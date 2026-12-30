@@ -110,7 +110,6 @@ class TuiApp implements App {
     this.doubleCtrlWindowMs = options.doubleCtrlCWindowMs ?? 2_000;
 
     const info = options.threadInfo;
-    const markdownTheme = createMarkdownTheme(this.palette);
 
     this.tui = new TuiAltScreen(options.terminal, false, undefined, {
       mouse: true,
@@ -135,7 +134,6 @@ class TuiApp implements App {
         activity: "idle",
         density: "standard",
       },
-      { palette: this.palette },
     );
 
     this.scroll = new ScrollView(this.timeline, { follow: "end", primary: true, scrollbar: "always" });

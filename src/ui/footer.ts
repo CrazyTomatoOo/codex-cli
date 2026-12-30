@@ -1,6 +1,6 @@
 import { truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
 
-import { type Palette, defaultPalette, dim } from "../render/styles.js";
+import { dim } from "../render/styles.js";
 
 /**
  * The fixed footer under the Editor.
@@ -48,11 +48,9 @@ const NARROW_SEPARATOR = "  ·  ";
 
 export class Footer implements Component {
   private current: FooterState;
-  private readonly palette: Palette;
   private cache: { width: number; lines: readonly string[] } | undefined;
 
-  constructor(initial: Partial<FooterState> & { cwd: string }, options: { palette?: Palette } = {}) {
-    this.palette = options.palette ?? defaultPalette;
+  constructor(initial: Partial<FooterState> & { cwd: string }) {
     this.current = {
       model: null,
       reasoningEffort: null,

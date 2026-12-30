@@ -6,7 +6,7 @@ import {
   encodeNotification,
   encodeRequest as encodeRequestLine,
 } from "./framing.js";
-import type { InitializeCapabilities, InitializeResponse } from "./generated/index.js";
+import type { InitializeCapabilities } from "./generated/index.js";
 
 /**
  * Protocol-level client for the `codex app-server` stdio channel.

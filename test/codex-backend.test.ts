@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { CodexBackend, formatSandboxPolicy, type BackendTransport } from "../src/backend/codex-backend.js";
+import { CodexBackend, formatSandboxPolicy } from "../src/backend/codex-backend.js";
 import type { BackendEvent, ThreadStartInfo } from "../src/backend/backend.js";
 import { FakeTransport } from "./helpers/fake-transport.js";
 

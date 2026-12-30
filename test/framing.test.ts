@@ -6,9 +6,6 @@ import { JsonLinesDecoder, encodeNotification, encodeRequest } from "../src/prot
 const framesOf = (decoder: JsonLinesDecoder, chunk: string) =>
   decoder.push(chunk).filter((line) => line.kind === "frame");
 
-const invalidOf = (decoder: JsonLinesDecoder, chunk: string) =>
-  decoder.push(chunk).filter((line) => line.kind === "invalid");
-
 describe("protocol framing: inbound", () => {
   it("buffers a half line until the terminator arrives", () => {
     const decoder = new JsonLinesDecoder();
