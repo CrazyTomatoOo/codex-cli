@@ -40,9 +40,13 @@ const TIME_TOLERANCE = CI ? 2 : 1;
 const SAMPLES = 100; // 100 consecutive scroll frames, 50 samples per measured group.
 const STREAM_SAMPLES = 50;
 /**
- * Each group is measured `RUNS` times and the **median run** is asserted (D11). A single
- * dev run straddled the 4ms mean budget (3.12–5.13ms across three runs) while P95 stayed
- * comfortably inside; GC/JIT timing jitter moves one run's mean, not the median's.
+ * Estimator (D11): each group is measured `RUNS` times, one warm-up frame per run.
+ *
+ * - `mean` is asserted on the **median run**: GC/JIT jitter lifts one run's average, not the
+ *   median's (three consecutive dev runs were observed at 3.12–5.13ms for the same workload).
+ * - `p95` is asserted on **each run's own p95** (the worst run must pass) and the 50ms stall
+ *   cap on **the worst single frame of all runs**, because the spec states them as
+ *   thresholds, not as averages.
  */
 const RUNS = CI ? 2 : 3;
 
@@ -126,12 +130,22 @@ function mean(samples: readonly number[]): number {
 
 interface Measurement {
   readonly label: string;
+  /** Median across runs (the estimator the mean gate uses). */
   readonly meanMs: number;
-  readonly p95Ms: number;
   readonly p50Ms: number;
+  readonly p95Ms: number;
+  /** Worst single run's p95 (the per-run p95 gate). */
+  readonly worstP95Ms: number;
+  /** Worst single frame across every run (the stall gate). */
+  readonly maxFrameMs: number;
   readonly samples: number;
-  /** One measurement per run, oldest first; the reported figures are their medians. */
-  readonly runs: readonly { readonly meanMs: number; readonly p95Ms: number; readonly p50Ms: number }[];
+  /** One measurement per run, oldest first. */
+  readonly runs: readonly {
+    readonly meanMs: number;
+    readonly p95Ms: number;
+    readonly p50Ms: number;
+    readonly maxMs: number;
+  }[];
 }
 
 function median(values: readonly number[]): number {
@@ -142,7 +156,10 @@ function median(values: readonly number[]): number {
   return ((sorted[middle - 1] ?? 0) + (sorted[middle] ?? 0)) / 2;
 }
 
-function measureOnce(iterations: number, frame: () => void): { meanMs: number; p50Ms: number; p95Ms: number } {
+function measureOnce(
+  iterations: number,
+  frame: () => void,
+): { meanMs: number; p50Ms: number; p95Ms: number; maxMs: number } {
   frame(); // warm-up: first render instantiates/highlights, exactly like a real mount.
   const samples: number[] = [];
   for (let index = 0; index < iterations; index++) {
@@ -150,7 +167,12 @@ function measureOnce(iterations: number, frame: () => void): { meanMs: number; p
     frame();
     samples.push(performance.now() - started);
   }
-  return { meanMs: mean(samples), p50Ms: percentile(samples, 0.5), p95Ms: percentile(samples, 0.95) };
+  return {
+    meanMs: mean(samples),
+    p50Ms: percentile(samples, 0.5),
+    p95Ms: percentile(samples, 0.95),
+    maxMs: Math.max(0, ...samples),
+  };
 }
 
 /**
@@ -159,7 +181,7 @@ function measureOnce(iterations: number, frame: () => void): { meanMs: number; p
  * work instead of a progressively longer document.
  */
 function measure(label: string, iterations: number, frame: () => void, reset?: () => void): Measurement {
-  const runs: { meanMs: number; p50Ms: number; p95Ms: number }[] = [];
+  const runs: { meanMs: number; p50Ms: number; p95Ms: number; maxMs: number }[] = [];
   for (let run = 0; run < RUNS; run++) {
     reset?.();
     runs.push(measureOnce(iterations, frame));
@@ -169,6 +191,8 @@ function measure(label: string, iterations: number, frame: () => void, reset?: (
     meanMs: median(runs.map((run) => run.meanMs)),
     p50Ms: median(runs.map((run) => run.p50Ms)),
     p95Ms: median(runs.map((run) => run.p95Ms)),
+    worstP95Ms: Math.max(...runs.map((run) => run.p95Ms)),
+    maxFrameMs: Math.max(...runs.map((run) => run.maxMs)),
     samples: iterations * RUNS,
     runs,
   };
@@ -177,8 +201,9 @@ function measure(label: string, iterations: number, frame: () => void, reset?: (
 function report(measurement: Measurement): void {
   console.log(
     `  ${measurement.label}: mean=${measurement.meanMs.toFixed(2)}ms ` +
-      `p50=${measurement.p50Ms.toFixed(2)}ms p95=${measurement.p95Ms.toFixed(2)}ms ` +
-      `(中位数 · ${String(RUNS)} 次 · 每次均值 ${measurement.runs.map((run) => run.meanMs.toFixed(2)).join("/")}ms)`,
+      `p50=${measurement.p50Ms.toFixed(2)}ms p95(中位)=${measurement.p95Ms.toFixed(2)}ms ` +
+      `p95(最差)=${measurement.worstP95Ms.toFixed(2)}ms max=${measurement.maxFrameMs.toFixed(2)}ms ` +
+      `(${String(RUNS)} 次 · 每次均值 ${measurement.runs.map((run) => run.meanMs.toFixed(2)).join("/")}ms)`,
   );
 }
 
@@ -206,15 +231,11 @@ class Assertions {
 
 function baselineA(assertions: Assertions): void {
   console.log(`\n=== 基线 A：内容变化帧预算（${String(WIDTH)}×${String(HEIGHT)}，${String(SAMPLES)} 帧滚动）===`);
-  // §1.1: the 4ms **mean** is the steady-state frame target. The streaming peak period is
-  // specified with a P95 hard cap (16ms) only, so the setText group gets a documented
-  // regression ceiling instead of the steady-state mean: its fixture re-lexes a growing
-  // markup paragraph every sample, and this bench's document (1000 turns / 120k visual rows)
-  // is heavier than the 69k-row prototype the 4ms figure came from.
+  // §1.2 baseline A: all three groups carry the same thresholds — mean <= 4ms and P95 <= 12ms
+  // (CI scales both by TIME_TOLERANCE). The mean is asserted on the median run, P95 on every
+  // run, and the 50ms stall cap on every frame of every run (§1.1 "must never happen").
   const meanLimit = 4 * TIME_TOLERANCE;
-  const streamMeanLimit = 6 * TIME_TOLERANCE;
   const p95Limit = 12 * TIME_TOLERANCE;
-  const streamP95Limit = 16 * TIME_TOLERANCE;
   const hardCap = 50 * TIME_TOLERANCE;
 
   for (const turns of [200, 1000]) {
@@ -287,22 +308,19 @@ function baselineA(assertions: Assertions): void {
     report(setTextFrames);
     report(scrollFrames);
 
-    for (const measurement of [frames, scrollFrames]) {
+    for (const measurement of [frames, setTextFrames, scrollFrames]) {
       assertions.check(
         measurement.meanMs <= meanLimit,
         `${measurement.label} 中位均值 ${measurement.meanMs.toFixed(2)}ms > ${String(meanLimit)}ms`,
       );
-    }
-    assertions.check(
-      setTextFrames.meanMs <= streamMeanLimit,
-      `流式 setText 中位均值 ${setTextFrames.meanMs.toFixed(2)}ms > ${String(streamMeanLimit)}ms（回归护栏）`,
-    );
-    for (const measurement of [frames, setTextFrames, scrollFrames]) {
-      assertions.check(measurement.p95Ms <= p95Limit, `${measurement.label} p95 ${measurement.p95Ms.toFixed(2)}ms > ${String(p95Limit)}ms`);
-    }
-    assertions.check(setTextFrames.p95Ms <= streamP95Limit, `流式 P95 ${setTextFrames.p95Ms.toFixed(2)}ms > ${String(streamP95Limit)}ms`);
-    for (const measurement of [frames, setTextFrames, scrollFrames]) {
-      assertions.check(measurement.p95Ms <= hardCap, `${measurement.label} 出现 >${String(hardCap)}ms 的卡顿帧`);
+      assertions.check(
+        measurement.worstP95Ms <= p95Limit,
+        `${measurement.label} 最差一次 P95 ${measurement.worstP95Ms.toFixed(2)}ms > ${String(p95Limit)}ms`,
+      );
+      assertions.check(
+        measurement.maxFrameMs <= hardCap,
+        `${measurement.label} 出现 ${measurement.maxFrameMs.toFixed(2)}ms 的卡顿帧 (>${String(hardCap)}ms)`,
+      );
     }
   }
 }
