@@ -268,14 +268,12 @@ describe("RpcClient timeout and close", () => {
     await assert.rejects(harness.client.request("thread/start", {}), /backend exited/);
   });
 
-  it("answers an unhandled server request with a JSON-RPC error envelope, never jsonrpc 2.0", () => {
+  it("answers an unhandled server request with a safe result envelope, never jsonrpc 2.0 or an error", () => {
     const harness = makeClient();
     harness.server({ method: "item/tool/requestUserInput", id: 4, params: {} });
 
     const reply = harness.frames().at(-1);
-    assert.deepEqual(Object.keys(reply ?? {}).sort(), ["error", "id"]);
-    assert.equal(reply?.id, 4);
-    assert.equal((reply?.error as { code?: number }).code, -32601);
+    assert.deepEqual(reply, { id: 4, result: { answers: {} } });
     assert.equal("jsonrpc" in (reply ?? {}), false);
   });
 });

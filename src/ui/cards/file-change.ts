@@ -266,6 +266,26 @@ function contentRowCount(rows: readonly DiffRow[]): number {
   return rows.reduce((count, row) => (row.kind === "hunk" ? count : count + 1), 0);
 }
 
+/**
+ * First N **content** rows of one section, keeping the hunk headers that introduce them.
+ * Used by the approval preview (`rowsPerFile: 8`), which must show real rows even when the
+ * file's diff exceeds the density fold budget.
+ */
+function leadingRows(section: FileSection, limit: number, theme: Theme): readonly BodyItem[] {
+  const rows = section.rows;
+  if (rows.length <= limit) return rows;
+  const kept: BodyItem[] = [];
+  let content = 0;
+  for (const row of rows) {
+    if (content >= limit) break;
+    kept.push(row);
+    if (row.kind !== "hunk") content += 1;
+  }
+  const remaining = contentRowCount(rows) - content;
+  if (remaining > 0) kept.push(note(theme, `… 其余 ${String(remaining)} 行（按 v 展开）`));
+  return kept;
+}
+
 function note(theme: Theme, text: string): string {
   return theme.muted(text);
 }
@@ -323,6 +343,8 @@ export interface DiffPreviewOptions {
   readonly pins?: ReadonlyMap<string, PinState>;
   readonly highlight?: LineHighlightFn;
   readonly wordDiffer?: WordDiffFn;
+  /** Cap each file's rows (approvals preview: first 8); omitted renders the density budget. */
+  readonly rowsPerFile?: number;
 }
 
 function buildSection(input: FileChangeInput, differ: WordDiffFn): FileSection {
@@ -361,7 +383,11 @@ export function renderDiffPreview(changes: readonly FileChangeInput[], options: 
     if (!expanded) continue;
     const pin = options.pins?.get(section.displayPath) ?? "auto";
     const language = detectLanguage(section.path);
-    for (const item of selectSectionItems(section, { density, pin, theme })) {
+    const items =
+      options.rowsPerFile === undefined
+        ? selectSectionItems(section, { density, pin, theme })
+        : leadingRows(section, options.rowsPerFile, theme);
+    for (const item of items) {
       if (typeof item === "string") lines.push(truncateToWidth(item, width, "", true));
       else for (const row of renderer.render(item, language, width)) lines.push(truncateToWidth(row, width, "", true));
     }

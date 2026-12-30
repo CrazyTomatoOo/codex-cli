@@ -62,6 +62,7 @@ import { Footer, type FooterActivity, type FooterState } from "./footer.js";
 import type { PlanSummary, RateWindowSummary } from "./footer-segments.js";
 import { HistoryTimeline } from "./history-timeline.js";
 import { InterruptGate, routeGlobalKey } from "./key-routing.js";
+import { ApprovalQueue } from "./overlays/approval-queue.js";
 import { ConflictDialog, type ConflictChoice, type ConflictVariant } from "./overlays/conflict-dialog.js";
 import { FullViewOverlay } from "./overlays/full-view.js";
 import { SessionPicker } from "./overlays/session-picker.js";
@@ -162,6 +163,7 @@ class TuiApp implements App {
   private readonly doubleCtrlWindowMs: number;
   private readonly tui: TuiAltScreen;
   private readonly editor: Editor;
+  private readonly approvals: ApprovalQueue;
   private readonly queue = new InputQueue();
   private readonly queuePreview: QueuePreviewBar;
   private readonly footer: Footer;
@@ -228,6 +230,18 @@ class TuiApp implements App {
 
     this.editor = new Editor(this.tui, buildEditorTheme(this.palette), { paddingX: 1 });
     this.editor.onSubmit = (text) => this.handleSubmit(text);
+    this.approvals = new ApprovalQueue({
+      host: this.tui,
+      editor: this.editor,
+      backend: options.backend,
+      theme: () => this.themeManager.theme as Theme,
+      rows: () => this.options.terminal.rows || 24,
+      columns: () => this.options.terminal.columns || 80,
+      requestRender: () => this.requestRender(),
+      isCurrentThread: (threadId) => threadId === this.currentThread.threadId,
+      getFileChanges: (itemId) => this.fileChangeCards.get(itemId)?.changes ?? [],
+      clock: this.clock,
+    });
     this.queuePreview = new QueuePreviewBar({
       queue: this.queue,
       palette: this.palette,
@@ -332,6 +346,15 @@ class TuiApp implements App {
     // Modal priority (#21 owns the full tree): while an overlay/picker holds focus, Esc and
     // Ctrl+C belong to that component's minimum-negative rule, not to the global slice.
     if (this.tui.hasOverlay()) {
+      // Global layer 1 (`keybindings-and-commands.md` §3.1): an active mouse selection wins
+      // over the modal's Esc; everything else falls through to the focused dialog component,
+      // which applies its own minimum-negative rule.
+      if (matchesKey(data, "ctrl+c") && this.tui.hasActiveSelection()) {
+        void this.tui.copyActiveSelectionToClipboard();
+        this.tui.resetTextSelection();
+        this.flash("已复制选中内容");
+        return { consume: true };
+      }
       if (!matchesKey(data, "ctrl+c")) this.lastCtrlCAt = undefined;
       return undefined;
     }
@@ -398,6 +421,9 @@ class TuiApp implements App {
     if (!this.interruptGate.shouldTrigger()) return;
 
     this.flash("正在中断当前 Turn…");
+    // Mask any pending approval dialog now; `serverRequest/resolved` (or the turn sweep)
+    // settles it. The request is not removed locally here (`interaction-approvals-steer.md` §3).
+    this.approvals.noteInterruptSent();
     void this.options.backend.interruptTurn(turnId).catch((error: unknown) => {
       // `-32600 no active turn to interrupt` means the turn already settled: not an error.
       if (isNoActiveTurnError(error)) return;
@@ -603,6 +629,13 @@ class TuiApp implements App {
         });
         this.handlePlanUpdated(event);
         return;
+      case "approval-request":
+        this.approvals.enqueue(event);
+        return;
+      case "server-request-resolved":
+        // The server already settled it: local cleanup only, never a duplicate reply.
+        this.approvals.settleServerRequest(event.requestId, { localOnly: true });
+        return;
       case "backend-exited":
         this.handleBackendExited(event.expected, event.code, event.signal);
         return;
@@ -611,6 +644,9 @@ class TuiApp implements App {
 
   private handleTurnCompleted(event: Extract<BackendEvent, { type: "turn-completed" }>): void {
     if (!this.turns.noteCompleted(event.turnId)) return;
+    // Fallback sweep: a turn transition may have withdrawn approvals the server can no
+    // longer answer, so any request left for this turn is settled here.
+    this.approvals.settleTurn(event.turnId);
     this.transient = null;
     this.activePlanTurnId = null;
     this.activePlanCard = undefined;
@@ -1339,6 +1375,10 @@ class TuiApp implements App {
   }
 
   private adoptThread(info: ThreadStartInfo, readOnly: boolean): void {
+    if (info.threadId !== this.currentThread.threadId) {
+      // Approvals belong to the thread that asked; a session switch abandons them locally.
+      this.approvals.clear({ localOnly: true });
+    }
     this.currentThread = info;
     this.readOnly = readOnly;
     this.readOnlyBanner.setEnabled(readOnly);
@@ -1640,6 +1680,7 @@ class TuiApp implements App {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
     this.stopSpinner();
+    this.approvals.clear({ localOnly: true });
     this.pickerOverlay = undefined;
     this.conflictOverlay = undefined;
     this.themePickerOverlay = undefined;

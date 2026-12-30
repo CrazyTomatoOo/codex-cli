@@ -1,7 +1,15 @@
 import type { Readable } from "node:stream";
 
 import { type Clock } from "../clock.js";
-import { RpcClient, RpcError, type InitializeResult, type ServerNotification } from "../protocol/rpc-client.js";
+import { RpcClient, RpcError, type InitializeResult, type ServerNotification, type ServerRequest } from "../protocol/rpc-client.js";
+import type { RequestId } from "../protocol/framing.js";
+import {
+  NO_REPLY,
+  isApprovalMethod,
+  parseApprovalRequest,
+  safeDeclineResult,
+  type ApprovalRequest,
+} from "../protocol/server-requests.js";
 import { asArray, asNumber, asRecord, asString, childRecord } from "../protocol/parse.js";
 import type { v2 } from "../protocol/generated/index.js";
 import type {
@@ -56,6 +64,8 @@ export class CodexBackend implements BackendClient {
   private readonly cwd: string;
   private readonly listeners = new Set<BackendEventListener>();
   private readonly maxNonJsonBeforeHandshake: number;
+  /** Deferred replies for approval requests the UI has not answered yet, keyed by request id. */
+  private readonly serverRequestReplies = new Map<string, (result: unknown) => void>();
   private initializeResultValue: InitializeResult | undefined;
   private threadId: string | undefined;
   private handshakeComplete = false;
@@ -214,6 +224,26 @@ export class CodexBackend implements BackendClient {
     return this.rpc.request<T>(method, params);
   }
 
+  answerServerRequest(requestId: RequestId, result: unknown): void {
+    const key = String(requestId);
+    const resolve = this.serverRequestReplies.get(key);
+    if (resolve === undefined) return;
+    this.serverRequestReplies.delete(key);
+    resolve(result);
+  }
+
+  abandonServerRequest(requestId: RequestId): void {
+    const key = String(requestId);
+    const resolve = this.serverRequestReplies.get(key);
+    if (resolve === undefined) return;
+    this.serverRequestReplies.delete(key);
+    resolve(NO_REPLY);
+  }
+
+  log(message: string): void {
+    this.transport.logLine(message);
+  }
+
   async shutdown(): Promise<void> {
     if (this.shutdownPromise) return this.shutdownPromise;
     this.rpc.close(new Error("codex app-server shutting down"));
@@ -234,6 +264,7 @@ export class CodexBackend implements BackendClient {
     this.transport.stdout.on("data", (chunk: string) => this.rpc.handleChunk(chunk));
 
     this.rpc.onNotification((notification) => this.handleNotification(notification));
+    this.rpc.onServerRequest((request) => this.handleServerRequest(request));
 
     this.transport.onExit((exit) => {
       this.emit({ type: "backend-exited", expected: exit.expected, code: exit.code, signal: exit.signal });
@@ -245,6 +276,52 @@ export class CodexBackend implements BackendClient {
    * Non-JSON stdout is noise, not a protocol error: the server sends no reply for one and
    * only complains on stderr. Before the handshake it is treated as a stuck/broken child.
    */
+  /**
+   * Server-request dispatch (`interaction-approvals-steer.md` §1/§2, `app-server-protocol` §7).
+   *
+   * - v2 approvals become `approval-request` events and stay unanswered (the returned
+   *   promise resolves when the UI answers or abandons the request).
+   * - Legacy v1 approvals are never rendered: log and decline immediately, never hang.
+   * - A malformed approval still gets its safe decline result.
+   * - Everything else goes through the documented non-approval seam below.
+   */
+  private handleServerRequest(request: ServerRequest): unknown | Promise<unknown> {
+    const approval = parseApprovalRequest(request);
+    if (approval !== undefined) return this.requestApproval(request.id, approval);
+
+    if (isApprovalMethod(request.method)) {
+      const legacy = request.method === "execCommandApproval" || request.method === "applyPatchApproval";
+      this.transport.logLine(
+        legacy
+          ? `# legacy v1 server request declined safely: ${request.method}`
+          : `# invalid approval params: ${request.method} (missing threadId/turnId/itemId)`,
+      );
+      return safeDeclineResult(request.method) ?? NO_REPLY;
+    }
+
+    return this.handleNonApprovalServerRequest(request);
+  }
+
+  private requestApproval(requestId: RequestId, approval: ApprovalRequest): Promise<unknown> {
+    return new Promise<unknown>((resolve) => {
+      // Register the reply before emitting: a listener may decline synchronously
+      // (non-current-thread refusal), and that answer must win.
+      this.serverRequestReplies.set(String(requestId), resolve);
+      this.emit({ type: "approval-request", requestId, ...approval });
+    });
+  }
+
+  /**
+   * Dispatch seam for the non-approval server requests (`item/tool/requestUserInput`, MCP
+   * elicitation, …) that ticket #21 fills. Until then every known request type is declined
+   * with its protocol payload and logged, and an unknown one gets a `null` result — never a
+   * dangling callback, which would wedge the turn.
+   */
+  protected handleNonApprovalServerRequest(request: ServerRequest): unknown {
+    this.transport.logLine(`# unhandled non-approval server request declined safely: ${request.method}`);
+    return safeDeclineResult(request.method) ?? null;
+  }
+
   private handleInvalidLine(line: string, error: string, count: number): void {
     this.transport.logLine(`# [stdout non-JSON #${count}] ${line} (${error})`);
     if (!this.handshakeComplete && count > this.maxNonJsonBeforeHandshake) {
@@ -397,6 +474,15 @@ export class CodexBackend implements BackendClient {
       case "thread/compacted": {
         const turnId = asString(params.turnId);
         if (turnId !== undefined) this.emit({ type: "thread-compacted", threadId, turnId });
+        return;
+      }
+      case "serverRequest/resolved": {
+        const requestId = params.requestId;
+        if (typeof requestId !== "number" && typeof requestId !== "string") return;
+        // The server resolved it (answered elsewhere, withdrawn, or turn transition): drop the
+        // deferred reply first so a late UI answer cannot write a duplicate result frame.
+        this.abandonServerRequest(requestId);
+        this.emit({ type: "server-request-resolved", threadId, requestId });
         return;
       }
       default:
