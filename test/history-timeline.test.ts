@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { setCapabilities, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { PNG } from "pngjs";
 
 import type { OlderPageOutcome } from "../src/backend/history-pager.js";
 import { SessionStore } from "../src/backend/session-store.js";
 import { defaultPalette } from "../src/render/styles.js";
+import { createCardContext } from "../src/ui/cards/base-card.js";
 import { HistoryTimeline, type ScrollPort } from "../src/ui/history-timeline.js";
+import { PinStore } from "../src/ui/pins.js";
 
 const WIDTH = 80;
 const SPINNERS = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/;
@@ -330,5 +336,159 @@ describe("HistoryTimeline top entry and paging", () => {
 
     deferred.resolve({ kind: "no-more" });
     await Promise.resolve();
+  });
+});
+
+describe("HistoryTimeline restored cards are interactive (H1/D1)", () => {
+  const LONG_OUTPUT = Array.from({ length: 60 }, (_, index) => `✓ test/case-${String(index)}.test.ts (12ms)`).join("\n");
+
+  function commandStore(): SessionStore {
+    const store = new SessionStore({ threadId: "thread-card", historyMode: "paginated" });
+    store.replaceHistory(
+      [
+        {
+          id: "turn-1",
+          status: "completed",
+          itemsView: "full",
+          items: [
+            {
+              type: "commandExecution",
+              id: "c1",
+              command: "npm test",
+              cwd: "/tmp",
+              status: "completed",
+              aggregatedOutput: LONG_OUTPUT,
+              exitCode: 0,
+              durationMs: 1_200,
+            },
+          ],
+        },
+      ],
+      null,
+    );
+    return store;
+  }
+
+  function cardTimeline(store: SessionStore, pins: PinStore): HistoryTimeline {
+    return new HistoryTimeline({
+      store,
+      pager: new StubPager(),
+      cardContext: createCardContext({ pins }),
+      scroll: () => new FakeScroll(),
+      requestRender: () => {},
+      toast: () => {},
+    });
+  }
+
+  it("forwards a header click by row offset, so the restored card toggles its pin and expands", () => {
+    const store = commandStore();
+    const pins = new PinStore();
+    const timeline = cardTimeline(store, pins);
+
+    const before = timeline.render(WIDTH);
+    const headerRow = timeline.offsetOfItem("c1", WIDTH);
+    assert.ok(headerRow !== undefined && headerRow >= 0, "the card has a document row");
+
+    const result = timeline.handleMouse({
+      type: "click",
+      button: "left",
+      x: 2,
+      y: headerRow,
+      width: WIDTH,
+    } as never);
+
+    assert.deepEqual(result, { handled: true }, "the click is forwarded, not swallowed");
+    assert.equal(pins.get("c1"), "pinned-open", "the click wrote the manual pin (timeline-layout.md:65)");
+
+    const after = timeline.render(WIDTH);
+    assert.ok(after.length > before.length, "the composite render reflects the expanded card");
+    assert.match(text(after), /case-59/);
+  });
+
+  it("mountedCards exposes every restored BaseCard in document order", () => {
+    const store = new SessionStore({ threadId: "thread-mount-cards", historyMode: "paginated" });
+    store.replaceHistory(
+      [
+        {
+          id: "turn-1",
+          status: "completed",
+          itemsView: "full",
+          items: [
+            { type: "userMessage", id: "u1", clientId: null, content: [{ type: "text", text: "one", text_elements: [] }] },
+            {
+              type: "reasoning",
+              id: "r1",
+              summary: ["thinking"],
+              content: [],
+              completedAtMs: null,
+            },
+            {
+              type: "commandExecution",
+              id: "c1",
+              command: "ls",
+              cwd: "/tmp",
+              status: "completed",
+              aggregatedOutput: "a",
+              exitCode: 0,
+              durationMs: 1,
+            },
+          ],
+        },
+      ],
+      null,
+    );
+
+    const cards = cardTimeline(store, new PinStore()).mountedCards();
+
+    assert.deepEqual(
+      cards.map((card) => card.id),
+      ["r1", "c1"],
+      "only structured cards are selectable, exactly like the live timeline",
+    );
+  });
+
+  it("re-renders a restored image card once its file read settles (D1)", async () => {
+    setCapabilities({ images: null, trueColor: true, hyperlinks: true });
+    const dir = await mkdtemp(join(tmpdir(), "codex-tui-history-image-"));
+    const path = join(dir, "shot.png");
+    const png = new PNG({ width: 80, height: 40 });
+    png.data.fill(180);
+    await writeFile(path, PNG.sync.write(png));
+
+    const store = new SessionStore({ threadId: "thread-image", historyMode: "paginated" });
+    store.replaceHistory(
+      [
+        {
+          id: "turn-1",
+          status: "completed",
+          itemsView: "full",
+          items: [
+            {
+              type: "userMessage",
+              id: "u1",
+              clientId: null,
+              content: [
+                { type: "text", text: "compare", text_elements: [] },
+                { type: "localImage", path },
+              ],
+            },
+          ],
+        },
+      ],
+      null,
+    );
+
+    const timeline = cardTimeline(store, new PinStore());
+    assert.match(text(timeline.render(90)), /正在读取图片…/, "the rebuilt card starts in reading state");
+
+    const deadline = Date.now() + 2_000;
+    while (/正在读取图片…/.test(text(timeline.render(90))) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const settled = timeline.render(90);
+    assert.doesNotMatch(text(settled), /正在读取图片…/, "the composite view observes the card's async content change");
+    assert.match(text(settled), /▀/, "the real thumbnail replaced the loading text");
+
+    await rm(dir, { recursive: true, force: true });
   });
 });

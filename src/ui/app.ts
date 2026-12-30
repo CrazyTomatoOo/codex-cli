@@ -549,8 +549,13 @@ class TuiApp implements App {
       pins: this.pins,
       requestRender: () => this.requestRender(),
       openFullView: (document) => this.openFullView(document),
+      // The header's `[复制]` action (`timeline-layout.md` §6): the same clipboard + toast
+      // path as card-mode `c`, bound to the clicked card rather than the selection.
+      copyCard: (card) => {
+        void this.copyCardText(card);
+      },
       // A non-TTY `rows` is `undefined`; `Math.floor(undefined * 0.5)` would make every image
-      // card's cache key `NaN` and re-render it on every frame (KNOWN-DEFECTS #3).
+      // card's cache key `NaN` and re-render it on every frame, so the app falls back to 24.
       viewportRows: () => this.options.terminal.rows ?? 24,
       // Card pin toggles are height-changing local actions: route them through the same
       // capture/restore transaction the timeline uses (spec §3.1).
@@ -1107,8 +1112,17 @@ class TuiApp implements App {
     return "none";
   }
 
+  /**
+   * Every card the two mount modes currently show, in document order. In history mode the
+   * cards live inside the single `HistoryTimeline` composite rather than as timeline children,
+   * so filtering `timeline.children` alone would report none of them (H1(b)).
+   */
   private mountedCards(): readonly BaseCard[] {
-    return this.timeline.children.filter((child): child is BaseCard => child instanceof BaseCard);
+    const cards: BaseCard[] = [...(this.historyTimeline?.mountedCards() ?? [])];
+    for (const child of this.timeline.children) {
+      if (child instanceof BaseCard) cards.push(child);
+    }
+    return cards;
   }
 
   private findMountedCard(id: string | null): BaseCard | undefined {
@@ -1255,6 +1269,11 @@ class TuiApp implements App {
       this.flash("没有选中的卡片");
       return;
     }
+    await this.copyCardText(card);
+  }
+
+  /** One copy path for card-mode `c` and the header's `[复制]` (`timeline-layout.md` §6). */
+  private async copyCardText(card: BaseCard): Promise<void> {
     const text = await card.readPlainText();
     const result = await this.copyToClipboard(text);
     if (result !== undefined) {

@@ -50,6 +50,11 @@ export interface CardContext {
   selectedId: string | null;
   requestRender(): void;
   openFullView(document: FullViewDocument): void;
+  /**
+   * Copied when the header's `[复制]` action is clicked (`timeline-layout.md` §6): the app
+   * writes `readPlainText()` to the clipboard and toasts. Absent in standalone contexts.
+   */
+  copyCard?(card: BaseCard): void;
   /** Live terminal height; image budgets use half of it. Default 24 for standalone cards. */
   viewportRows(): number;
   /**
@@ -70,6 +75,7 @@ export interface CardContextOptions {
   readonly selectedId?: string | null;
   readonly requestRender?: () => void;
   readonly openFullView?: (document: FullViewDocument) => void;
+  readonly copyCard?: (card: BaseCard) => void;
   readonly viewportRows?: () => number;
   readonly anchoredChange?: <T>(mutate: () => T) => T;
 }
@@ -85,6 +91,7 @@ export function createCardContext(options: CardContextOptions = {}): CardContext
     selectedId: options.selectedId ?? null,
     requestRender: options.requestRender ?? (() => {}),
     openFullView: options.openFullView ?? (() => {}),
+    ...(options.copyCard === undefined ? {} : { copyCard: options.copyCard }),
     viewportRows: options.viewportRows ?? (() => 24),
     ...(options.anchoredChange === undefined ? {} : { anchoredChange: options.anchoredChange }),
   };
@@ -98,7 +105,18 @@ export interface BaseCardOptions {
   readonly autoOpen?: (density: DensityPreset) => boolean;
 }
 
-const FULL_VIEW_HIT_COLUMNS = 13;
+/** One clickable header action and its column range inside the card width. */
+interface HeaderHit {
+  readonly action: "full-view" | "copy";
+  readonly start: number;
+  readonly end: number;
+}
+
+interface RightActions {
+  readonly text: string;
+  /** Action ranges relative to the start of the action cluster (after the status badge). */
+  readonly actions: readonly { readonly action: "full-view" | "copy"; readonly offset: number; readonly width: number }[];
+}
 
 export abstract class BaseCard implements Component {
   readonly id: string;
@@ -109,6 +127,8 @@ export abstract class BaseCard implements Component {
   private readonly autoOpenDefault: ((density: DensityPreset) => boolean) | undefined;
   private contentVersion = 0;
   private cache: { readonly key: string; readonly lines: readonly string[] } | undefined;
+  /** Column ranges of the clickable header actions, from the last build. */
+  private headerHits: readonly HeaderHit[] = [];
 
   constructor(options: BaseCardOptions) {
     this.id = options.id;
@@ -264,25 +284,59 @@ export abstract class BaseCard implements Component {
     const right = this.rightActions(theme, expanded);
     const body = this.bodyLines(Math.max(1, width - 4), expanded);
     const footer = this.footerText();
+    // `rowWithRight` (rail/quote) right-aligns, so the cluster ends on the last column; the
+    // framed header reserves `" ─╮"` after it.
+    const rightStart = chrome === "framed" || this.fixedChrome === "framed" ? width - 3 - visibleWidth(right.text) : width - visibleWidth(right.text);
+    this.headerHits = this.headerHitRanges(right, rightStart, width);
 
     switch (chrome) {
       case "quote":
-        return this.buildQuote(width, title, right, body, theme, paint);
+        return this.buildQuote(width, title, right.text, body, theme, paint);
       case "rail":
-        return this.buildRail(width, title, right, body, footer, theme, paint);
+        return this.buildRail(width, title, right.text, body, footer, theme, paint);
       case "framed":
       default:
-        return this.buildFramed(width, title, right, body, footer, theme, paint);
+        return this.buildFramed(width, title, right.text, body, footer, theme, paint);
     }
   }
 
-  private rightActions(theme: Theme, expanded: boolean): string {
+  /**
+   * The header's right cluster: `[status]  [复制]  [全文]  [展开|收起]`
+   * (`timeline-layout.md` §6). `复制` is always offered — every card can copy its raw plain
+   * text — while `全文` only exists when the card has a reader document.
+   */
+  private rightActions(theme: Theme, expanded: boolean): RightActions {
     const status = this.headerRight();
-    const actions: string[] = [];
-    if (this.fullViewDocument() !== undefined) actions.push(this.fullViewLabel());
-    actions.push(expanded ? "收起" : "展开");
-    const hint = theme.muted(actions.join("  "));
-    return status === "" ? hint : `${status}  ${hint}`;
+    const labels: { readonly label: string; readonly action?: "full-view" | "copy" }[] = [];
+    labels.push({ label: "复制", action: "copy" });
+    if (this.fullViewDocument() !== undefined) labels.push({ label: this.fullViewLabel(), action: "full-view" });
+    labels.push({ label: expanded ? "收起" : "展开" });
+
+    const separator = "  ";
+    const actions: { action: "full-view" | "copy"; offset: number; width: number }[] = [];
+    let offset = 0;
+    for (const entry of labels) {
+      if (entry.action !== undefined) actions.push({ action: entry.action, offset, width: visibleWidth(entry.label) });
+      offset += visibleWidth(entry.label) + visibleWidth(separator);
+    }
+    const text = labels.map((entry) => entry.label).join(separator);
+    const prefix = status === "" ? 0 : visibleWidth(status) + visibleWidth(separator);
+    const shifted = actions.map((action) => ({ ...action, offset: action.offset + prefix }));
+    const hint = theme.muted(text);
+    return { text: status === "" ? hint : `${status}${separator}${hint}`, actions: shifted };
+  }
+
+  /** Absolute column ranges for the actions; a degraded (truncated) cluster offers none. */
+  private headerHitRanges(right: RightActions, rightStart: number, width: number): readonly HeaderHit[] {
+    const rightWidth = visibleWidth(right.text);
+    // `rowWithRight` truncates the cluster when it cannot share the row: no stable columns.
+    const fits = rightWidth + 1 < width && rightStart >= 0;
+    if (!fits) return [];
+    return right.actions.map((action) => ({
+      action: action.action,
+      start: rightStart + action.offset,
+      end: rightStart + action.offset + action.width - 1,
+    }));
   }
 
   private borderPainter(theme: Theme, selected: boolean): (text: string) => string {
@@ -389,9 +443,14 @@ export abstract class BaseCard implements Component {
     this.context.selectedId = this.id;
 
     if (event.y === 0) {
-      const document = this.fullViewDocument();
-      if (document !== undefined && event.width - event.x <= FULL_VIEW_HIT_COLUMNS) {
-        this.context.openFullView(document);
+      // Header buttons win over the generic "click the header toggles" rule
+      // (`keybindings-and-commands.md` §2.2).
+      const hit = this.headerHits.find((candidate) => event.x >= candidate.start && event.x <= candidate.end);
+      if (hit?.action === "full-view") {
+        const document = this.fullViewDocument();
+        if (document !== undefined) this.context.openFullView(document);
+      } else if (hit?.action === "copy") {
+        this.context.copyCard?.(this);
       } else {
         this.togglePin();
       }

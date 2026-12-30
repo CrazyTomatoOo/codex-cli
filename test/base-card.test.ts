@@ -260,6 +260,26 @@ describe("BaseCard mouse interaction", () => {
     assert.equal(card.isExpanded(), false);
   });
 
+  it("copies the raw plain text from the 复制 header action without toggling the pin", () => {
+    const { card, context } = makeCard(["alpha", "beta"]);
+    const copied: string[] = [];
+    context.copyCard = (target) => {
+      copied.push(target.plainText());
+    };
+    const header = plain(card.render(40))[0] ?? "";
+    const index = header.indexOf("复制");
+    assert.ok(index >= 0, `the header shows the 复制 action: ${header}`);
+    // Mouse x is a display column, so measure the prefix instead of using the char index.
+    const column = visibleWidth(header.slice(0, index));
+
+    const result = card.handleMouse(click({ x: column, y: 0 }));
+
+    assert.deepEqual(result, { handled: true });
+    assert.deepEqual(copied, ["alpha\nbeta"], "the card copies its ANSI-free plain text");
+    assert.equal(card.isExpanded(), true, "copying does not toggle the card");
+    assert.equal(card.pinState(), "auto", "copying writes no manual pin");
+  });
+
   it("opens the full view from the rightmost 13 columns of the title row", () => {
     const { card, context } = makeCard();
     context.density = "compact";

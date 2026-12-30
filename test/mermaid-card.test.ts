@@ -307,12 +307,13 @@ describe("MermaidCard chrome and interaction", () => {
       ctrl: false,
     });
 
-    card.render(100);
+    const header = stripTerminalSequences(card.render(100)[0] ?? "");
     assert.equal(card.handleMouse(headerClick(0))?.handled, true);
     assert.equal(opened.length, 0, "a left-side header click toggles the pin");
     assert.equal(card.isExpanded(), false);
 
-    card.handleMouse(headerClick(97));
+    // Header buttons own their own columns; click the [放大] label itself.
+    card.handleMouse(headerClick(visibleWidth(header.slice(0, header.indexOf("放大")))));
     assert.equal(opened[0]?.variant, "mermaid");
     assert.equal(opened[0]?.title, "Mermaid · 流程图");
   });

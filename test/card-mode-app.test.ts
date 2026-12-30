@@ -338,3 +338,63 @@ describe("Ctrl+C layer at app level", () => {
     assert.match(screenText(harness.app), /再按一次 Ctrl\+C 退出/);
   });
 });
+describe("card selection mode over restored history (H1)", () => {
+  const RESUMED = "01c3d761-9004-7892-bd68-22997978cdaa";
+
+  function restoredPage(): Record<string, unknown> {
+    return {
+      data: [
+        {
+          id: "turn-history",
+          status: "completed",
+          itemsView: "full",
+          error: null,
+          startedAt: 1,
+          completedAt: 2,
+          items: [
+            {
+              type: "commandExecution",
+              id: "restored-cmd",
+              command: "npm test",
+              cwd: CWD,
+              status: "completed",
+              aggregatedOutput: "✓ all green",
+              exitCode: 0,
+              durationMs: 900,
+            },
+          ],
+        },
+      ],
+      nextCursor: null,
+      backwardsCursor: null,
+    };
+  }
+
+  it("Ctrl+O, navigation and Enter reach cards mounted by HistoryTimeline", async () => {
+    const harness = await makeApp();
+    harness.backend.respond("thread/turns/list", restoredPage());
+
+    harness.terminal.type(`/resume ${RESUMED}`);
+    harness.terminal.pressEnter();
+    await settle(harness);
+    assert.match(screenText(harness.app), /Thread 01c3d761/, "the restored history is mounted");
+
+    harness.terminal.feed(CTRL_O);
+    await settle(harness);
+    const text = screenText(harness.app);
+    assert.match(text, /选卡中/, "card mode entered even though the cards live in the composite");
+    assert.equal((text.match(/▸ /g) ?? []).length, 1, "exactly one restored card is marked");
+    assert.match(rows(harness.app)[selectedRow(harness.app)] ?? "", /\$ npm test/);
+
+    harness.terminal.feed("\r");
+    await settle(harness);
+    assert.match(screenText(harness.app), /收起/, "Enter expanded the restored card");
+    assert.match(screenText(harness.app), /all green/, "the expanded body is composed on the next frame");
+
+    harness.terminal.feed(ESC);
+    await settle(harness);
+    harness.terminal.type("/quit");
+    harness.terminal.pressEnter();
+    await harness.exit;
+  });
+});
