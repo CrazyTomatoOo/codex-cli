@@ -7,6 +7,7 @@ import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import { isHexColor, resolveTheme, USER_OVERRIDABLE_TOKENS } from "../render/palette.js";
 import type { DensityPreset } from "../ui/density.js";
 import { isDensityPreset } from "../ui/density.js";
+import { messageOf } from "../errors.js";
 
 /**
  * `$CODEX_HOME/tui.toml` — the TUI's own appearance/interaction config, kept separate from
@@ -274,9 +275,6 @@ function isNotFound(error: unknown): boolean {
   return typeof error === "object" && error !== null && (error as { code?: string }).code === "ENOENT";
 }
 
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 // Re-exported for callers that validate appearance values without a full config read.
 export { isHexColor, isDensityPreset };

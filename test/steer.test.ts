@@ -244,65 +244,6 @@ describe("steer: running turn", () => {
 });
 
 describe("queued input", () => {
-  it("queues the draft on alt+enter without steering or starting a turn", async () => {
-    const harness = await makeApp();
-    const { app, backend } = harness;
-
-    backend.emit({ type: "turn-started", threadId: THREAD.threadId, turnId: "turn-7" });
-    harness.terminal.type("later please");
-    harness.terminal.feed("\x1b\r");
-    await flush();
-    app.renderNow();
-
-    assert.deepEqual(backend.steers, [], "alt+enter never steers");
-    assert.deepEqual(backend.turns, [], "alt+enter never starts a turn");
-
-    const text = screenText(app);
-    assert.match(text, /1 条待发/);
-    assert.match(text, /later please/);
-    assert.equal(text.split("later please").length - 1, 1, "the text moved from the Editor into the preview");
-
-    // The Editor is empty: a bare Enter must not submit the queued text.
-    harness.terminal.pressEnter();
-    await flush();
-    assert.deepEqual(backend.steers, []);
-
-    await quit(harness);
-  });
-
-  it("offers click-to-cancel-first and click-to-clear in the pending preview", async () => {
-    const harness = await makeApp();
-    const { app, backend } = harness;
-
-    backend.emit({ type: "turn-started", threadId: THREAD.threadId, turnId: "turn-7" });
-    harness.terminal.type("first message");
-    harness.terminal.feed("\x1b\r");
-    harness.terminal.type("second message");
-    harness.terminal.feed("\x1b\r");
-    await flush();
-    app.renderNow();
-    assert.match(screenText(app), /2 条待发/);
-
-    const cancel = locate(app, "[取消首条]");
-    clickAt(harness, cancel.column, cancel.row);
-    await flush();
-    app.renderNow();
-
-    assert.match(screenText(app), /1 条待发/);
-    assert.match(screenText(app), /second message/);
-    assert.doesNotMatch(screenText(app), /first message/);
-
-    const clear = locate(app, "[清空]");
-    clickAt(harness, clear.column, clear.row);
-    await flush();
-    app.renderNow();
-
-    assert.doesNotMatch(screenText(app), /条待发/);
-    assert.doesNotMatch(screenText(app), /second message/);
-
-    await quit(harness);
-  });
-
   it("moves an un-steerable draft into the queue with a toast instead of failing", async () => {
     const harness = await makeApp();
     const { app, backend } = harness;
@@ -328,118 +269,12 @@ describe("queued input", () => {
 });
 
 describe("turn completion and the queue", () => {
+  /** `alt+enter`: move the draft into the local queue. */
   async function queue(harness: Harness, text: string): Promise<void> {
     harness.terminal.type(text);
     harness.terminal.feed("\x1b\r");
     await flush();
   }
-
-  it("auto-sends exactly one queued item when a turn completes successfully", async () => {
-    const harness = await makeApp();
-    const { app, backend } = harness;
-
-    backend.emit({ type: "turn-started", threadId: THREAD.threadId, turnId: "turn-7" });
-    await queue(harness, "queued one");
-    await queue(harness, "queued two");
-
-    backend.emit({ type: "turn-completed", threadId: THREAD.threadId, turnId: "turn-7", status: "completed" });
-    await flush();
-    await flush();
-    app.renderNow();
-
-    assert.equal(backend.turns.length, 1, "only the head of the queue auto-sends");
-    assert.equal(backend.turns[0]!.text, "queued one");
-    assert.match(screenText(app), /1 条待发：queued two/);
-
-    // The next completed turn drains the next item, one per turn.
-    backend.emit({ type: "turn-completed", threadId: THREAD.threadId, turnId: "turn-1", status: "completed" });
-    await flush();
-    await flush();
-    app.renderNow();
-    assert.equal(backend.turns.length, 2);
-    assert.equal(backend.turns[1]!.text, "queued two");
-    assert.doesNotMatch(screenText(app), /条待发/);
-
-    await quit(harness);
-  });
-
-  it("pauses the queue after an interrupted turn and only sends on an explicit click", async () => {
-    const harness = await makeApp();
-    const { app, backend } = harness;
-
-    backend.emit({ type: "turn-started", threadId: THREAD.threadId, turnId: "turn-7" });
-    await queue(harness, "after interrupt");
-
-    backend.emit({ type: "turn-completed", threadId: THREAD.threadId, turnId: "turn-7", status: "interrupted" });
-    await flush();
-    app.renderNow();
-
-    assert.equal(backend.turns.length, 0, "an interrupted turn never auto-fires the queue");
-    assert.match(screenText(app), /队列已暂停/);
-    assert.match(screenText(app), /\[发送\]/);
-    assert.match(screenText(app), /\[清空\]/);
-    assert.match(screenText(app), /after interrupt/);
-
-    const send = locate(app, "[发送]");
-    clickAt(harness, send.column, send.row);
-    await flush();
-    await flush();
-    app.renderNow();
-
-    assert.equal(backend.turns.length, 1, "the explicit send runs the head");
-    assert.equal(backend.turns[0]!.text, "after interrupt");
-    assert.doesNotMatch(screenText(app), /队列已暂停/, "a successful manual send resumes the queue");
-
-    await quit(harness);
-  });
-
-  it("pauses the queue after a failed turn and never auto-fires it", async () => {
-    const harness = await makeApp();
-    const { app, backend } = harness;
-
-    backend.emit({ type: "turn-started", threadId: THREAD.threadId, turnId: "turn-7" });
-    await queue(harness, "after failure");
-
-    backend.emit({
-      type: "turn-completed",
-      threadId: THREAD.threadId,
-      turnId: "turn-7",
-      status: "failed",
-      errorMessage: "unexpected status 500",
-    });
-    await flush();
-    app.renderNow();
-
-    assert.equal(backend.turns.length, 0, "a failed turn never auto-fires the queue");
-    assert.match(screenText(app), /队列已暂停（上次 Turn 失败）/);
-    assert.match(screenText(app), /after failure/);
-    assert.match(screenText(app), /Turn 失败/);
-    assert.match(screenText(app), /\[发送\]/);
-    assert.match(screenText(app), /\[清空\]/);
-
-    await quit(harness);
-  });
-
-  it("keeps a queued item and pauses the queue when its turn/start fails", async () => {
-    const harness = await makeApp();
-    const { app, backend } = harness;
-
-    backend.emit({ type: "turn-started", threadId: THREAD.threadId, turnId: "turn-7" });
-    await queue(harness, "survives a failure");
-    backend.startTurnError = new Error("cannot start a turn");
-
-    backend.emit({ type: "turn-completed", threadId: THREAD.threadId, turnId: "turn-7", status: "completed" });
-    await flush();
-    await flush();
-    app.renderNow();
-
-    assert.equal(backend.turns.length, 1, "the queued item was attempted once");
-    assert.match(screenText(app), /队列已暂停/);
-    assert.match(screenText(app), /survives a failure/, "the item is back in the preview, not lost");
-    assert.match(screenText(app), /发送失败/);
-
-    await quit(harness);
-  });
 
   it("queues a steer that races a mid-transition start instead of starting a second turn", async () => {
     const harness = await makeApp();

@@ -1,14 +1,11 @@
 import { backendErrorCode } from "./backend.js";
+import { messageOf } from "../errors.js";
 
 /**
  * Classification for the three `-32600` `turn/steer` conditions the spec tells us to
  * recover from (`interaction-approvals-steer.md` §4). The server only guarantees the code
  * and human-readable messages, so match the documented phrases and fall back to `data`.
  */
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function dataText(error: unknown): string {
   const data = (error as { data?: unknown }).data;

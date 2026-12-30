@@ -78,6 +78,7 @@ import { ImageCard, type ImageSource, type ImageViewerSource } from "./cards/ima
 import { AssistantMarkdownCard } from "./cards/assistant-markdown.js";
 import { FileChangeCard } from "./cards/file-change.js";
 import { McpCard } from "./cards/mcp.js";
+import { messageOf } from "../errors.js";
 import { NoticeCard } from "./cards/notice-line.js";
 import { TurnErrorCard } from "./cards/turn-error.js";
 import { PlanCard, PlanTextCard } from "./cards/plan.js";
@@ -511,7 +512,7 @@ class TuiApp implements App {
       },
     });
     this.suspendedBanner = new SuspendedBanner({
-      count: () => this.approvals.deferredCount,
+      count: () => this.approvals.pendingWhileDeferred,
       theme: () => this.themeManager.theme as Theme,
       onRestore: () => {
         this.approvals.restoreDeferred();
@@ -523,7 +524,7 @@ class TuiApp implements App {
       palette: this.palette,
       requestRender: () => this.requestRender(),
       onCancelFirst: () => {
-        this.queue.removeFirst();
+        this.queue.shift();
       },
       onClear: () => {
         this.queue.clear();
@@ -569,6 +570,17 @@ class TuiApp implements App {
       // path as card-mode `c`, bound to the clicked card rather than the selection.
       copyCard: (card) => {
         void this.copyCardText(card);
+      },
+      // A mouse click selects without forcing card mode; while the mode is on, the same
+      // click moves the selection (focus + invalidation included) instead of a raw write.
+      selectCard: (id) => {
+        this.cardContext.selectedId = id;
+        if (this.cardSelection.isActive) {
+          this.cardSelection.select(id);
+          this.applyCardSelection();
+        } else {
+          this.invalidateTimeline();
+        }
       },
       // A non-TTY `rows` is `undefined`; `Math.floor(undefined * 0.5)` would make every image
       // card's cache key `NaN` and re-render it on every frame, so the app falls back to 24.
@@ -1218,7 +1230,10 @@ class TuiApp implements App {
 
   private enterCardMode(): void {
     const cards = this.mountedCards();
-    this.cardSelection.enter(cards.map((card) => card.id));
+    const ids = cards.map((card) => card.id);
+    // Start from the card a click already selected, else the first mounted card (§2.1/§2.2).
+    const clicked = cards.findIndex((card) => card.id === this.cardContext.selectedId);
+    this.cardSelection.enter(ids, clicked >= 0 ? clicked : 0);
     this.applyCardSelection();
     this.updateFooter({ cardMode: true });
     this.requestRender();
@@ -1812,7 +1827,7 @@ class TuiApp implements App {
         if (this.userItems.has(item.id)) return;
         this.userItems.add(item.id);
         const card = new UserMessageCard(item.text, { palette: this.palette });
-        this.userMessageCards.set(item.id, card);
+        this.registerCard(item.id, card);
         this.appendToTimeline(card);
         this.appendUserImageCards(item.id, item.images ?? []);
         return;
@@ -1926,8 +1941,7 @@ class TuiApp implements App {
     const existing = this.reasoningCards.get(item.id);
     if (existing !== undefined) return existing;
     const card = new ReasoningCard({ id: item.id, context: this.cardContext });
-    this.reasoningCards.set(item.id, card);
-    this.structuredCards.set(item.id, card);
+    this.registerCard(item.id, card);
     this.appendToTimeline(card);
     return card;
   }
@@ -1943,8 +1957,7 @@ class TuiApp implements App {
       exitCode: item.exitCode,
       durationMs: item.durationMs,
     });
-    this.commandCards.set(item.id, card);
-    this.structuredCards.set(item.id, card);
+    this.registerCard(item.id, card);
     this.appendToTimeline(card);
     return card;
   }
@@ -1964,8 +1977,7 @@ class TuiApp implements App {
       images: item.images,
       errorMessage: item.errorMessage,
     });
-    this.mcpCards.set(item.id, card);
-    this.structuredCards.set(item.id, card);
+    this.registerCard(item.id, card);
     this.appendToTimeline(card);
     return card;
   }
@@ -1974,8 +1986,7 @@ class TuiApp implements App {
     const existing = this.webSearchCards.get(item.id);
     if (existing !== undefined) return existing;
     const card = new WebSearchCard({ id: item.id, context: this.cardContext, query: item.query, results: item.results });
-    this.webSearchCards.set(item.id, card);
-    this.structuredCards.set(item.id, card);
+    this.registerCard(item.id, card);
     this.appendToTimeline(card);
     return card;
   }
@@ -1984,8 +1995,7 @@ class TuiApp implements App {
     const existing = this.planTextCards.get(item.id);
     if (existing !== undefined) return existing;
     const card = new PlanTextCard({ id: item.id, context: this.cardContext, text: item.text });
-    this.planTextCards.set(item.id, card);
-    this.structuredCards.set(item.id, card);
+    this.registerCard(item.id, card);
     this.appendToTimeline(card);
     return card;
   }
@@ -1999,8 +2009,7 @@ class TuiApp implements App {
       changes: item.changes,
       status: item.status,
     });
-    this.fileChangeCards.set(item.id, card);
-    this.structuredCards.set(item.id, card);
+    this.registerCard(item.id, card);
     this.appendToTimeline(card);
     return card;
   }
@@ -2011,6 +2020,7 @@ class TuiApp implements App {
       const card = new PlanCard({ id: `plan-${event.turnId}`, context: this.cardContext });
       this.activePlanCard = card;
       this.activePlanTurnId = event.turnId;
+      this.registerCard(`plan-${event.turnId}`, card);
       this.appendToTimeline(card);
     }
     this.activePlanCard.setPlan({ steps, explanation: event.explanation });
@@ -2286,7 +2296,7 @@ class TuiApp implements App {
       if (card === undefined) continue;
       card.markSent();
       this.userItems.add(match.itemId);
-      this.userMessageCards.set(match.itemId, card);
+      this.registerCard(match.itemId, card);
       this.pendingSteerCards.delete(match.clientId);
       this.pendingSteerInputs.delete(match.clientId);
     }
@@ -2496,7 +2506,7 @@ class TuiApp implements App {
         idPrefix: itemId,
       },
     });
-    this.agentCards.set(itemId, card);
+    this.registerCard(itemId, card);
     this.appendToTimeline(card);
     return card;
   }
@@ -2557,7 +2567,7 @@ class TuiApp implements App {
       openOriginal: (path) => this.openOriginalImage(path),
       ...(this.forceImageFallback ? { forceFallback: true } : {}),
     });
-    this.imageCardById.set(id, card);
+    this.registerCard(id, card);
     return card;
   }
 
@@ -2678,6 +2688,67 @@ class TuiApp implements App {
 
   private documentLineCount(width = this.documentWidth()): number {
     return this.timeline.render(width).length;
+  }
+
+  /**
+   * The single write gate for every item-card registry (J3). Creation, eviction and teardown
+   * used to keep ten parallel maps in sync by hand; now they all funnel through here, and a
+   * new card kind only needs one `instanceof` branch.
+   */
+  private registerCard<T extends Component>(itemId: string, card: T): T {
+    if (card instanceof CommandCard) this.commandCards.set(itemId, card);
+    else if (card instanceof ReasoningCard) this.reasoningCards.set(itemId, card);
+    else if (card instanceof McpCard) this.mcpCards.set(itemId, card);
+    else if (card instanceof WebSearchCard) this.webSearchCards.set(itemId, card);
+    else if (card instanceof PlanTextCard) this.planTextCards.set(itemId, card);
+    else if (card instanceof FileChangeCard) this.fileChangeCards.set(itemId, card);
+    else if (card instanceof UserMessageCard) this.userMessageCards.set(itemId, card);
+    else if (card instanceof AssistantMarkdownCard) this.agentCards.set(itemId, card);
+    else if (card instanceof ImageCard) {
+      this.imageCards.add(itemId);
+      this.imageCardById.set(itemId, card);
+      return card;
+    }
+    if (card instanceof BaseCard) this.structuredCards.set(itemId, card);
+    return card;
+  }
+
+  /** Drops every registry entry an item owns, including its image-card ids (J3). */
+  private forgetCard(itemId: string): void {
+    this.structuredCards.delete(itemId);
+    this.userMessageCards.delete(itemId);
+    this.agentCards.delete(itemId);
+    this.commandCards.delete(itemId);
+    this.reasoningCards.delete(itemId);
+    this.mcpCards.delete(itemId);
+    this.webSearchCards.delete(itemId);
+    this.planTextCards.delete(itemId);
+    this.fileChangeCards.delete(itemId);
+    this.fileChangeTurns.delete(itemId);
+    const imagePrefix = `${itemId}:image:`;
+    for (const id of [...this.imageCards]) {
+      if (!id.startsWith(imagePrefix)) continue;
+      this.imageCards.delete(id);
+      this.mcpImageFingerprints.delete(id);
+      this.imageCardById.delete(id);
+    }
+  }
+
+  /** `/resume` teardown: every registry empties together (J3). */
+  private forgetAllCards(): void {
+    this.structuredCards.clear();
+    this.userMessageCards.clear();
+    this.agentCards.clear();
+    this.commandCards.clear();
+    this.reasoningCards.clear();
+    this.mcpCards.clear();
+    this.webSearchCards.clear();
+    this.planTextCards.clear();
+    this.fileChangeCards.clear();
+    this.fileChangeTurns.clear();
+    this.imageCards.clear();
+    this.imageCardById.clear();
+    this.mcpImageFingerprints.clear();
   }
 
   /** Component → stable item id, for pin/selection accounting and eviction cleanup. */
@@ -2836,18 +2907,7 @@ class TuiApp implements App {
 
     // Drop the app-level references too: keeping the card objects alive would keep their
     // render caches (the actual memory) alive as well, defeating the collapse.
-    for (const id of removedIds) {
-      this.structuredCards.delete(id);
-      this.userMessageCards.delete(id);
-      this.agentCards.delete(id);
-      this.commandCards.delete(id);
-      this.reasoningCards.delete(id);
-      this.mcpCards.delete(id);
-      this.webSearchCards.delete(id);
-      this.planTextCards.delete(id);
-      this.fileChangeCards.delete(id);
-      this.fileChangeTurns.delete(id);
-    }
+    for (const id of removedIds) this.forgetCard(id);
     return { removed, evicted, itemIds: removedIds };
   }
 
@@ -2907,7 +2967,7 @@ class TuiApp implements App {
         const views = createHistoryItemViews(turn, item, this.cardContext, actions);
         const primary = views[0];
         // Register the rebuilt card so `/search-full` + `revealItem` can locate it again.
-        if (primary !== undefined) this.structuredCards.set(item.id, primary);
+        if (primary !== undefined) this.registerCard(item.id, primary);
         for (const view of views) {
           if (block.components.length > 0) block.components.push(new Spacer(1));
           block.components.push(view);
@@ -3047,8 +3107,7 @@ class TuiApp implements App {
       this.stopSpinner();
       this.updateFooter({ activity: "idle" });
       if (options.card !== undefined && options.clientUserMessageId !== undefined) {
-        this.pendingSteerCards.delete(options.clientUserMessageId);
-        this.removeTimelineItem(options.card);
+        this.withdrawSteerCard(options.clientUserMessageId, options.card);
       }
       if (options.queueItem !== undefined) {
         this.queue.unshift(options.queueItem);
@@ -3128,23 +3187,19 @@ class TuiApp implements App {
         return;
       }
       if (isNotSteerableError(error)) {
-        this.pendingSteerCards.delete(params.clientUserMessageId);
-        this.pendingSteerInputs.delete(params.clientUserMessageId);
-        this.removeTimelineItem(card);
-        this.queue.enqueue({ text, images: attachments.map((attachment) => attachment.path) });
-        this.clearSentAttachments(attachments);
-        this.requestRender();
+        this.withdrawSteerCard(params.clientUserMessageId, card, {
+          enqueue: { text, images: attachments.map((attachment) => attachment.path) },
+          attachments,
+        });
         this.flash("本轮不可插话，已转为本轮结束后发送");
         return;
       }
       if (isNoActiveTurnError(error)) {
         if (this.turns.isStarting) {
-          this.pendingSteerCards.delete(params.clientUserMessageId);
-          this.pendingSteerInputs.delete(params.clientUserMessageId);
-          this.removeTimelineItem(card);
-          this.queue.enqueue({ text, images: attachments.map((attachment) => attachment.path) });
-          this.clearSentAttachments(attachments);
-          this.requestRender();
+          this.withdrawSteerCard(params.clientUserMessageId, card, {
+            enqueue: { text, images: attachments.map((attachment) => attachment.path) },
+            attachments,
+          });
           this.flash("当前 Turn 正在切换，已放入待发队列");
           return;
         }
@@ -3152,12 +3207,31 @@ class TuiApp implements App {
         await this.startTurn(text, { clientUserMessageId: params.clientUserMessageId, card, attachments });
         return;
       }
-      this.pendingSteerCards.delete(params.clientUserMessageId);
-      this.pendingSteerInputs.delete(params.clientUserMessageId);
-      this.removeTimelineItem(card);
+      this.withdrawSteerCard(params.clientUserMessageId, card);
       this.restoreDraft(text);
       this.flash(`插话失败：${messageOf(error)}`);
     }
+  }
+
+  /**
+   * Withdraws one optimistic steer card the server will never accept: the map entries, the
+   * timeline card, and (when it becomes a queued turn) the chip attachments move together, so
+   * the four failure branches cannot drift apart (J6).
+   */
+  private withdrawSteerCard(
+    clientUserMessageId: string,
+    card: UserMessageCard,
+    options: {
+      readonly enqueue?: { readonly text: string; readonly images: readonly string[] };
+      readonly attachments?: readonly ImageAttachment[];
+    } = {},
+  ): void {
+    this.pendingSteerCards.delete(clientUserMessageId);
+    this.pendingSteerInputs.delete(clientUserMessageId);
+    this.removeTimelineItem(card);
+    if (options.enqueue !== undefined) this.queue.enqueue(options.enqueue);
+    this.clearSentAttachments(options.attachments);
+    this.requestRender();
   }
 
   /** Drops exactly the attachments the confirmed message carried; newer pastes survive. */
@@ -3534,17 +3608,7 @@ class TuiApp implements App {
     this.pendingSteerInputs.clear();
     this.retriedTurns.clear();
     this.queue.clear();
-    this.structuredCards.clear();
-    this.imageCards.clear();
-    this.imageCardById.clear();
-    this.mcpImageFingerprints.clear();
-    this.commandCards.clear();
-    this.reasoningCards.clear();
-    this.mcpCards.clear();
-    this.webSearchCards.clear();
-    this.planTextCards.clear();
-    this.fileChangeCards.clear();
-    this.fileChangeTurns.clear();
+    this.forgetAllCards();
     this.activePlanCard = undefined;
     this.activePlanTurnId = null;
     this.historyTimeline = undefined;
@@ -4321,8 +4385,7 @@ class TuiApp implements App {
     this.disposeSuspendGuard();
     this.historyTimeline?.dispose();
     for (const card of this.commandCards.values()) void card.dispose();
-    this.fileChangeCards.clear();
-    this.fileChangeTurns.clear();
+    this.forgetAllCards();
 
     // 1. Restore the terminal *first*: the alt screen, cursor and mouse modes are the
     //    user's terminal, and a wedged backend must never keep it hostage.
@@ -4428,9 +4491,6 @@ function buildEditorTheme(palette: Palette): EditorTheme {
   return { borderColor: (text) => palette.border(text), selectList };
 }
 
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 /**
  * Post-reconnect `thread/resume` failure classes. Only `other` fails the reconnection attempt;

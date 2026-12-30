@@ -70,8 +70,6 @@ export class ApprovalQueue {
   private readonly options: ApprovalQueueOptions;
   private readonly clock: Clock;
   private readonly store = new PendingRequestStore();
-  /** Request ids whose answer was already written; their settle must not write a second one. */
-  private readonly answered = new Set<string>();
   private active: ActiveDialog | undefined;
   /** Sticky until every pending request settles: an interrupt masks dialogs that arrive late. */
   private interrupting = false;
@@ -128,7 +126,6 @@ export class ApprovalQueue {
     const entry = this.store.settle(requestId);
     if (entry === undefined) return false;
 
-    const key = String(requestId);
     const wasActive = this.active?.entry === entry;
     if (wasActive) {
       const active = this.active as ActiveDialog;
@@ -143,10 +140,9 @@ export class ApprovalQueue {
       this.clock.clearInterval(timer);
     }
 
-    if (!this.answered.has(key) && options.localOnly !== true) {
+    if (options.localOnly !== true) {
       this.options.backend.answerServerRequest(entry.requestId, declineResultFor(entry.kind));
     }
-    this.answered.delete(key);
     if (this.store.size === 0) this.interrupting = false;
 
     if (wasActive) {
@@ -185,9 +181,14 @@ export class ApprovalQueue {
     this.options.requestRender();
   }
 
-  /** Number of waiting requests while a dialog is deferred (0 when none is suspended). */
-  get deferredCount(): number {
-    return this.store.firstSuspended() === undefined ? 0 : this.store.size;
+  /**
+   * How many requests are waiting **while at least one dialog is deferred**; 0 when nothing
+   * is suspended (the banner row is then hidden). The banner reports the whole waiting set,
+   * not just the parked entry: `⏸ N 个请求等待响应` must not under-count work still queued
+   * behind the deferred dialog (J7 renamed it so the name matches the value).
+   */
+  get pendingWhileDeferred(): number {
+    return this.store.suspendedCount === 0 ? 0 : this.store.size;
   }
 
   /**
@@ -254,13 +255,15 @@ export class ApprovalQueue {
     this.startCountdown(entry, dialog, remaining);
   }
 
+  /**
+   * Writes the user's answer once, then settles locally. `store.settle` is the idempotence
+   * ledger: after the answer this request is gone, so a later `serverRequest/resolved` or
+   * `turn/completed` sweep finds nothing and never writes a second reply (J11).
+   */
   private answer(entry: PendingRequestEntry, result: unknown): void {
-    const key = String(entry.requestId);
-    if (this.answered.has(key)) return;
     if (this.store.get(entry.requestId) === undefined) return; // Resolved while rendering.
-    this.answered.add(key);
     this.options.backend.answerServerRequest(entry.requestId, result);
-    this.settleServerRequest(entry.requestId);
+    this.settleServerRequest(entry.requestId, { localOnly: true });
   }
 
   private presentNext(): void {

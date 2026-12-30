@@ -51,8 +51,6 @@ export interface HistoryTimelineOptions {
   pager: OlderPageSource;
   /** Shared card view state (density/style/theme/pins/full-view); app passes its own. */
   cardContext?: CardContext;
-  /** Deprecated: pre-#18 palette option retained for callers; cards use `cardContext.theme`. */
-  palette?: unknown;
   /** The live primary scroll view, read lazily so the app can create it after the TUI. */
   scroll: () => ScrollPort;
   requestRender: () => void;

@@ -138,6 +138,24 @@ describe("card selection mode", () => {
     assert.match(screenText(harness.app), /\$ ls -la[^\n]*展开/, "collapsed again");
   });
 
+  it("starts card mode on the card the user just clicked (J10)", async () => {
+    const harness = await makeApp();
+    mountCommandCard(harness, "ls -la");
+    mountCommandCard(harness, "pwd");
+    harness.app.renderNow();
+
+    const row = rows(harness.app).findIndex((line) => line.includes("$ pwd"));
+    const column = (rows(harness.app)[row] ?? "").indexOf("$ pwd");
+    harness.terminal.feed(`\x1b[<0;${String(column + 1)};${String(row + 1)}M`);
+    harness.terminal.feed(`\x1b[<0;${String(column + 1)};${String(row + 1)}m`);
+    await settle(harness);
+    assert.match(rows(harness.app)[selectedRow(harness.app)] ?? "", /\$ pwd/, "the click marked that card");
+
+    harness.terminal.feed(CTRL_O);
+    await settle(harness);
+    assert.match(rows(harness.app)[selectedRow(harness.app)] ?? "", /\$ pwd/, "Ctrl+O continues from the clicked card");
+  });
+
   it("f and Ctrl+G open the selected card's full view", async () => {
     const harness = await makeApp();
     mountCommandCard(harness, "ls -la");

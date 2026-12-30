@@ -9,7 +9,6 @@ import { PNG } from "pngjs";
 
 import type { OlderPageOutcome } from "../src/backend/history-pager.js";
 import { SessionStore } from "../src/backend/session-store.js";
-import { defaultPalette } from "../src/render/styles.js";
 import { createCardContext } from "../src/ui/cards/base-card.js";
 import { HistoryTimeline, type ScrollPort } from "../src/ui/history-timeline.js";
 import { PinStore } from "../src/ui/pins.js";
@@ -42,7 +41,6 @@ function makeTimeline(store: SessionStore, pager: StubPager, scroll = new FakeSc
   return new HistoryTimeline({
     store,
     pager,
-    palette: defaultPalette,
     scroll: () => scroll,
     requestRender: () => {},
     toast: () => {},

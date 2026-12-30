@@ -55,6 +55,12 @@ export interface CardContext {
    * writes `readPlainText()` to the clipboard and toasts. Absent in standalone contexts.
    */
   copyCard?(card: BaseCard): void;
+  /**
+   * A click selected this card. The app owns selection (it also syncs `CardSelection`, focus
+   * and invalidation, `keybindings-and-commands.md` §2.2); absent in standalone contexts,
+   * where the card writes `selectedId` itself.
+   */
+  selectCard?(id: string): void;
   /** Live terminal height; image budgets use half of it. Default 24 for standalone cards. */
   viewportRows(): number;
   /**
@@ -76,6 +82,7 @@ export interface CardContextOptions {
   readonly requestRender?: () => void;
   readonly openFullView?: (document: FullViewDocument) => void;
   readonly copyCard?: (card: BaseCard) => void;
+  readonly selectCard?: (id: string) => void;
   readonly viewportRows?: () => number;
   readonly anchoredChange?: <T>(mutate: () => T) => T;
 }
@@ -92,6 +99,7 @@ export function createCardContext(options: CardContextOptions = {}): CardContext
     requestRender: options.requestRender ?? (() => {}),
     openFullView: options.openFullView ?? (() => {}),
     ...(options.copyCard === undefined ? {} : { copyCard: options.copyCard }),
+    ...(options.selectCard === undefined ? {} : { selectCard: options.selectCard }),
     viewportRows: options.viewportRows ?? (() => 24),
     ...(options.anchoredChange === undefined ? {} : { anchoredChange: options.anchoredChange }),
   };
@@ -440,7 +448,8 @@ export abstract class BaseCard implements Component {
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     if (event.type !== "click" || event.button !== "left") return undefined;
-    this.context.selectedId = this.id;
+    if (this.context.selectCard === undefined) this.context.selectedId = this.id;
+    else this.context.selectCard(this.id);
 
     if (event.y === 0) {
       // Header buttons win over the generic "click the header toggles" rule

@@ -8,6 +8,7 @@ import { parseThreadListRow, type ThreadSummary } from "../../backend/history-pa
 import { asArray, asRecord } from "../../protocol/parse.js";
 import { type Palette, defaultPalette, dim } from "../../render/styles.js";
 import { shortenPath } from "../footer.js";
+import { messageOf } from "../../errors.js";
 
 /**
  * Centered `/resume` modal (the `/resume` ticket's selector, spec §3.2).
@@ -393,6 +394,3 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}

@@ -597,7 +597,8 @@ export class FileChangeCard extends BaseCard {
       if (pinKey !== undefined) {
         const model = this.ensureModels().find((entry) => entry.pinKey === pinKey);
         if (model !== undefined) {
-          this.context.selectedId = this.id;
+          if (this.context.selectCard === undefined) this.context.selectedId = this.id;
+          else this.context.selectCard(this.id);
           this.toggleSectionKey(model);
           return { handled: true };
         }
