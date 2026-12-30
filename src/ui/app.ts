@@ -291,6 +291,10 @@ class TuiApp implements App {
   private readonly forceImageFallback: boolean;
   private readonly openUrlHandler: (url: string) => void;
   private readonly imageCards = new Set<string>();
+  /** Image card objects by stable id, so a re-sent payload can be replaced in place (D5). */
+  private readonly imageCardById = new Map<string, ImageCard>();
+  /** Payload fingerprint of each MCP image card, to detect a same-index replacement. */
+  private readonly mcpImageFingerprints = new Map<string, string>();
   private imageViewerOverlay: OverlayHandle | undefined;
   private imageViewerInstance: ImageViewerOverlay | undefined;
   private readonly footer: Footer;
@@ -2443,22 +2447,45 @@ class TuiApp implements App {
     });
   }
 
-  /** One ImageCard per inline image payload in an MCP tool result. */
+  /**
+   * One ImageCard per inline image payload in an MCP tool result. A re-sent result can replace
+   * the payload at the same index, so the card is keyed by index *and* its bytes: a changed
+   * payload replaces the image in place instead of leaving the stale one (D5). Indices the new
+   * result no longer has are detached.
+   */
   private appendMcpImageCards(item: Extract<StreamItem, { kind: "mcp" }>): void {
+    const ids = new Set<string>();
     item.images.forEach((image, index) => {
       const id = `${item.id}:image:${String(index)}`;
-      if (this.imageCards.has(id)) return;
-      this.imageCards.add(id);
+      ids.add(id);
       const extension = image.mimeType === "image/jpeg" ? "jpg" : "png";
       const filename = `${item.server}-${item.tool}-${String(index + 1)}.${extension}`;
-      this.appendToTimeline(
-        this.createImageCard(id, { kind: "inline", data: image.data, mimeType: image.mimeType, filename }),
-      );
+      const source: ImageSource = { kind: "inline", data: image.data, mimeType: image.mimeType, filename };
+      const fingerprint = `${image.mimeType}|${String(image.data.length)}|${shortHash(image.data)}`;
+      const existing = this.imageCardById.get(id);
+      if (existing !== undefined) {
+        if (this.mcpImageFingerprints.get(id) === fingerprint) return;
+        this.mcpImageFingerprints.set(id, fingerprint);
+        existing.setSource(source);
+        return;
+      }
+      this.mcpImageFingerprints.set(id, fingerprint);
+      this.imageCards.add(id);
+      this.appendToTimeline(this.createImageCard(id, source));
     });
+
+    // A shorter re-send means those images no longer exist: detach their cards.
+    for (const [id, card] of this.imageCardById) {
+      if (!id.startsWith(`${item.id}:image:`) || ids.has(id)) continue;
+      this.imageCards.delete(id);
+      this.mcpImageFingerprints.delete(id);
+      this.imageCardById.delete(id);
+      this.removeTimelineItem(card);
+    }
   }
 
   private createImageCard(id: string, source: ImageSource): ImageCard {
-    return new ImageCard({
+    const card: ImageCard = new ImageCard({
       id,
       context: this.cardContext,
       source,
@@ -2466,6 +2493,8 @@ class TuiApp implements App {
       openOriginal: (path) => this.openOriginalImage(path),
       ...(this.forceImageFallback ? { forceFallback: true } : {}),
     });
+    this.imageCardById.set(id, card);
+    return card;
   }
 
   private appendNotice(
@@ -3439,6 +3468,9 @@ class TuiApp implements App {
     this.retriedTurns.clear();
     this.queue.clear();
     this.structuredCards.clear();
+    this.imageCards.clear();
+    this.imageCardById.clear();
+    this.mcpImageFingerprints.clear();
     this.commandCards.clear();
     this.reasoningCards.clear();
     this.mcpCards.clear();
@@ -4379,4 +4411,14 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
       },
     );
   });
+}
+
+/** FNV-1a over the payload, so a replacement is detected without retaining a second copy. */
+function shortHash(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < text.length; index++) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16);
 }

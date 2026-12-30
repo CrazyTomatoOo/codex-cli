@@ -1,5 +1,6 @@
 import { densitySpec } from "../density.js";
 import { interruptLabel, type InterruptReason } from "../interrupt-reason.js";
+import { mcpImageMarker } from "../mcp-content.js";
 import type { Theme } from "../../render/palette.js";
 import { BaseCard, type BaseCardOptions, type FullViewDocument } from "./base-card.js";
 import { splitPlainLines, wrapPlainLines } from "./card-text.js";
@@ -152,7 +153,7 @@ export class McpCard extends BaseCard {
     if (this.args !== undefined) parts.push(JSON.stringify(this.args, null, 2) ?? String(this.args));
     if (this.errorMessage !== null && this.errorMessage !== "") parts.push(`错误：${this.errorMessage}`);
     if (this.resultText !== "") parts.push(this.resultText);
-    for (const image of this.resultImages) parts.push(`[图片 ${image.mimeType}]`);
+    for (const image of this.resultImages) parts.push(mcpImageMarker(image.mimeType));
     return parts.join("\n");
   }
 
@@ -173,7 +174,7 @@ export class McpCard extends BaseCard {
       if (rows.length > 0) rows.push("");
       rows.push(...splitPlainLines(this.resultText));
     }
-    for (const image of this.resultImages) rows.push(`[图片 ${image.mimeType}]`);
+    for (const image of this.resultImages) rows.push(mcpImageMarker(image.mimeType));
     return rows;
   }
 

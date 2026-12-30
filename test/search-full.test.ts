@@ -158,6 +158,24 @@ describe("full-card search over the session data model", () => {
   });
 });
 
+describe("MCP image markers are one source (D4)", () => {
+  it("indexes inline images with the same marker the card copies and export writes", () => {
+    const item = {
+      kind: "mcpToolCall" as const,
+      id: "m-img",
+      server: "shots",
+      tool: "grab",
+      status: "completed" as const,
+      arguments: {},
+      result: { content: [{ type: "image", data: "AAA", mimeType: "image/png" }] },
+      error: null,
+      durationMs: 1,
+    } as unknown as Parameters<typeof itemSearchText>[0];
+
+    assert.match(itemSearchText(item), /\[图片 image\/png\]/);
+  });
+});
+
 describe("search over an explicit turn slice (new history page first)", () => {
   it("only reports hits from the turns it was given", () => {
     const store = buildStore();

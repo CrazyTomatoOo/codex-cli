@@ -193,6 +193,31 @@ describe("live MCP image rendering", () => {
     await quit(harness);
   });
 
+  it("replaces a same-index MCP image when a later patch carries a new payload (D5)", async () => {
+    setCapabilities({ images: null, trueColor: true, hyperlinks: true });
+    const harness = await makeApp();
+
+    const first = mcpImageItem("mcp-patch", [{ data: pngBase64(160, 90), mimeType: "image/png" }]);
+    harness.backend.emit({ type: "turn-started", threadId: THREAD.threadId, turnId: "turn-1" });
+    harness.backend.emit({ type: "item-started", threadId: THREAD.threadId, turnId: "turn-1", item: first });
+    harness.backend.emit({ type: "item-completed", threadId: THREAD.threadId, turnId: "turn-1", item: first });
+    harness.app.renderNow();
+    assert.match(screenText(harness.app), /160×90/);
+
+    // The server re-sends the item with a different payload at the same index.
+    const second = mcpImageItem("mcp-patch", [{ data: pngBase64(160, 40), mimeType: "image/png" }]);
+    harness.backend.emit({ type: "item-completed", threadId: THREAD.threadId, turnId: "turn-1", item: second });
+    await flush();
+    harness.app.renderNow();
+
+    const text = screenText(harness.app);
+    assert.match(text, /160×40/, "the image card shows the new payload");
+    assert.doesNotMatch(text, /160×90/, "the stale payload is gone");
+    assert.equal(text.split("screenshot-capture-1.png").length - 1, 1, "still exactly one image card");
+
+    await quit(harness);
+  });
+
   it("forces the restricted preview when the app is started in that mode", async () => {
     setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
     const harness = await makeApp({ forceImageFallback: true });
