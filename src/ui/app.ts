@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdir, readFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, unlink } from "node:fs/promises";
 import { basename, resolve } from "node:path";
 
 import {
@@ -286,6 +286,8 @@ class TuiApp implements App {
   private readonly chips: AttachmentChipBar;
   private readonly clipboard: ClipboardSource;
   private readonly attachmentDir: string | undefined;
+  /** Temp image files this app wrote for `Ctrl+V`; only these are ever deleted (D2). */
+  private readonly clipboardImagePaths = new Set<string>();
   private readonly forceImageFallback: boolean;
   private readonly openUrlHandler: (url: string) => void;
   private readonly imageCards = new Set<string>();
@@ -495,9 +497,11 @@ class TuiApp implements App {
       requestRender: () => this.requestRender(),
       onRemove: (attachment) => {
         this.attachments.remove(attachment.id);
+        void this.releaseClipboardImage(attachment.path);
         this.requestRender();
       },
       onClear: () => {
+        for (const attachment of this.attachments.attachments) void this.releaseClipboardImage(attachment.path);
         this.attachments.clear();
         this.requestRender();
       },
@@ -850,6 +854,7 @@ class TuiApp implements App {
   private async attachClipboardImage(image: ClipboardImage): Promise<void> {
     try {
       const path = await writeClipboardImage(image.bytes, image.mimeType, this.attachmentDir);
+      this.clipboardImagePaths.add(path);
       const dimensions = getImageDimensions(Buffer.from(image.bytes).toString("base64"), image.mimeType);
       const attachment: ImageAttachment = {
         id: randomUUID(),
@@ -1280,6 +1285,35 @@ class TuiApp implements App {
       return;
     }
     await this.copyCardText(card);
+  }
+
+  /**
+   * Deletes one app-owned clipboard temp file unless a session item still references it
+   * (`/export --images` and restored history read those paths, so they must survive).
+   */
+  private async releaseClipboardImage(path: string): Promise<void> {
+    if (!this.clipboardImagePaths.has(path)) return;
+    if (this.sessionReferencesPath(path)) return;
+    this.clipboardImagePaths.delete(path);
+    try {
+      await unlink(path);
+    } catch {
+      // Already gone (or another process cleaned it): nothing to report.
+    }
+  }
+
+  /** Every app-owned temp file still unreferenced at shutdown is removed. */
+  private async releaseUnreferencedClipboardImages(): Promise<void> {
+    for (const path of [...this.clipboardImagePaths]) await this.releaseClipboardImage(path);
+  }
+
+  private sessionReferencesPath(path: string): boolean {
+    for (const turn of this.session.turns) {
+      for (const item of turn.items) {
+        if (item.kind === "userMessage" && item.images.includes(path)) return true;
+      }
+    }
+    return false;
   }
 
   /** One copy path for card-mode `c` and the header's `[复制]` (`timeline-layout.md` §6). */
@@ -3147,7 +3181,9 @@ class TuiApp implements App {
       cwd: this.options.cwd,
       homeDir: this.options.homeDir ?? process.env.HOME ?? "",
       now: () => this.clock.now(),
-      getRows: () => Math.max(8, Math.floor(this.options.terminal.rows * 0.72)),
+      // A non-TTY `rows` is `undefined`: `Math.floor(undefined * 0.72)` is NaN and the picker
+      // would compute a NaN capacity, slicing an empty list. Clamp like `viewportRows`.
+      getRows: () => Math.max(8, Math.floor((this.options.terminal.rows ?? 24) * 0.72)),
       onSelect: (thread) => {
         this.closePicker();
         void this.restoreSession(thread.threadId);
@@ -4204,6 +4240,7 @@ class TuiApp implements App {
       } catch {
         // Shutdown is best effort; the supervisor's exit hook is the last line of defence.
       } finally {
+        await this.releaseUnreferencedClipboardImages();
         if (this.unsubscribeBackend) {
           this.unsubscribeBackend();
           this.unsubscribeBackend = undefined;

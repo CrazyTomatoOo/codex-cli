@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -149,6 +149,51 @@ describe("Ctrl+V clipboard image", () => {
     assert.deepEqual(await readFile(localImage.path), Buffer.from(bytes));
 
     await quit(harness);
+  });
+
+  it("unlinks an unsent clipboard temp file on exit, and a removed chip's file at once (D2)", async () => {
+    const bytes = pngBytes(24, 16);
+    const harness = await makeApp({ clipboard: fakeClipboard({ bytes, mimeType: "image/png" }, null) });
+    await paste(harness);
+    assert.equal((await readdir(harness.attachmentDir)).length, 1, "the pasted bytes live in a temp file");
+
+    // Removing the chip before sending makes the file unreachable: delete it immediately.
+    const chipRow = screenRows(harness.app).findIndex((line) => line.includes("▣"));
+    const chipLine = screenRows(harness.app)[chipRow] ?? "";
+    const column = chipLine.indexOf("▣");
+    harness.terminal.feed(`\x1b[<0;${String(column + 1)};${String(chipRow + 1)}M`);
+    harness.terminal.feed(`\x1b[<0;${String(column + 1)};${String(chipRow + 1)}m`);
+    await waitFor(harness.app, () => !screenText(harness.app).includes("▣"));
+    // The unlink is deliberately async (a failed unlink must never break the UI).
+    await delay(50);
+    assert.deepEqual(await readdir(harness.attachmentDir), [], "the removed chip's temp file is gone");
+
+    await quit(harness);
+  });
+
+  it("keeps a file the loaded session references (history/export) and cleans unsent ones", async () => {
+    const bytes = pngBytes(24, 16);
+    const kept = await makeApp({ clipboard: fakeClipboard({ bytes, mimeType: "image/png" }, null) });
+    await paste(kept);
+    const [name] = await readdir(kept.attachmentDir);
+    assert.ok(name !== undefined);
+    const path = join(kept.attachmentDir, name);
+    // The server echoes the sent message with its localImage, so the data model holds the path.
+    kept.backend.emit({ type: "turn-started", threadId: THREAD.threadId, turnId: "turn-1" });
+    kept.backend.emit({
+      type: "item-completed",
+      threadId: THREAD.threadId,
+      turnId: "turn-1",
+      item: { kind: "user-message", id: "u-img", text: "keep me", images: [path] },
+    });
+    await quit(kept);
+    assert.deepEqual(await readdir(kept.attachmentDir), [name], "a referenced attachment survives exit");
+
+    const unsent = await makeApp({ clipboard: fakeClipboard({ bytes, mimeType: "image/png" }, null) });
+    await paste(unsent);
+    assert.equal((await readdir(unsent.attachmentDir)).length, 1);
+    await quit(unsent);
+    assert.deepEqual(await readdir(unsent.attachmentDir), [], "an unsent attachment is cleaned up");
   });
 
   it("inserts clipboard text into the Editor instead of swallowing Ctrl+V", async () => {
