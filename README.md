@@ -24,7 +24,7 @@
 
 ### 环境要求
 
-- Node.js >= 20
+- Node.js >= 22.19.0
 - 已安装并登录 Codex CLI，或配置了可用的 OpenAI API Key
 
 ### 本地开发
