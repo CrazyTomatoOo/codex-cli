@@ -13,12 +13,14 @@ import { OSC133_PROMPT_START, type Palette, bold, defaultPalette } from "../../r
 export class UserMessageCard implements Component {
   private readonly text: string;
   private readonly roleLabel: string;
+  private readonly badge: string | null;
   private readonly palette: Palette;
   private cache: { width: number; lines: readonly string[] } | undefined;
 
-  constructor(text: string, options: { roleLabel?: string; palette?: Palette } = {}) {
+  constructor(text: string, options: { roleLabel?: string; palette?: Palette; badge?: string | null } = {}) {
     this.text = text;
     this.roleLabel = options.roleLabel ?? "You";
+    this.badge = options.badge ?? null;
     this.palette = options.palette ?? defaultPalette;
   }
 
@@ -45,7 +47,8 @@ export class UserMessageCard implements Component {
     const contentWidth = Math.max(1, width - visibleWidth(bar));
     const pad = (line: string): string => truncateToWidth(line, width, "", true);
 
-    const lines: string[] = [pad(`${OSC133_PROMPT_START}${bar}${bold(this.roleLabel)}`)];
+    const badge = this.badge === null || this.badge === "" ? "" : `  ${this.palette.accent(this.badge)}`;
+    const lines: string[] = [pad(`${OSC133_PROMPT_START}${bar}${bold(this.roleLabel)}${badge}`)];
     for (const sourceLine of this.text.split("\n")) {
       if (sourceLine === "") {
         lines.push(pad(bar));
