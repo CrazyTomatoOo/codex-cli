@@ -104,7 +104,7 @@ import {
 } from "./scroll-anchor.js";
 import { installSuspendGuard, isSuspendKey, SUSPEND_TOAST } from "./suspend-guard.js";
 import { createBuiltInSearchBridge, createSearchStyles, SEARCH_SCOPE_HINT, type BuiltInSearchBridge } from "./alt-search.js";
-import { DEFER_REQUEST_KEY, InterruptGate, routeGlobalKey } from "./key-routing.js";
+import { InterruptGate } from "./interrupt-gate.js";
 import {
   assetsDirectoryFor,
   exportFileNotice,
