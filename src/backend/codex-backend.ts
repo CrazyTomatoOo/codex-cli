@@ -420,8 +420,19 @@ export function mapItem(rawItem: unknown): StreamItem | undefined {
     case "userMessage": {
       const parts = asArray(item.content) ?? [];
       const text = parts.map((part) => asString(asRecord(part)?.text) ?? "").join("");
+      const images = parts
+        .map((part) => asRecord(part))
+        .filter((part) => asString(part?.type) === "localImage")
+        .map((part) => asString(part?.path))
+        .filter((path): path is string => path !== undefined);
       const clientId = asString(item.clientId);
-      return { kind: "user-message", id, text, ...(clientId === undefined ? {} : { clientId }) };
+      return {
+        kind: "user-message",
+        id,
+        text,
+        ...(images.length === 0 ? {} : { images }),
+        ...(clientId === undefined ? {} : { clientId }),
+      };
     }
     case "agentMessage":
       return { kind: "agent-message", id, text: asString(item.text) ?? "" };

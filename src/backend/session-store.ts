@@ -59,6 +59,8 @@ export type SessionItem =
       readonly kind: "userMessage";
       readonly clientId: string | null;
       readonly text: string;
+      /** `localImage` paths from the message content, kept for cards and `/export`. */
+      readonly images: readonly string[];
     })
   | (SessionItemBase & { readonly kind: "agentMessage"; readonly text: string; readonly phase: string | null })
   | (SessionItemBase & {
@@ -661,10 +663,14 @@ function parseItem(raw: unknown): SessionItem | undefined {
 
   switch (type) {
     case "userMessage": {
-      const text = (asArray(record.content) ?? [])
-        .map((part) => asString(asRecord(part)?.text) ?? "")
-        .join("");
-      return { ...base, kind: "userMessage", clientId: asString(record.clientId) ?? null, text };
+      const parts = asArray(record.content) ?? [];
+      const text = parts.map((part) => asString(asRecord(part)?.text) ?? "").join("");
+      const images = parts
+        .map((part) => asRecord(part))
+        .filter((part) => asString(part?.type) === "localImage")
+        .map((part) => asString(part?.path))
+        .filter((path): path is string => path !== undefined);
+      return { ...base, kind: "userMessage", clientId: asString(record.clientId) ?? null, text, images };
     }
     case "agentMessage":
       return { ...base, kind: "agentMessage", text: asString(record.text) ?? "", phase: asString(record.phase) ?? null };
