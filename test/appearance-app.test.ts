@@ -207,7 +207,7 @@ describe("live reasoning and plan cards", () => {
       content: [],
     });
     harness.backend.emit({
-      type: "reasoning-summary-part",
+      type: "reasoning-summary-part-added",
       threadId: THREAD.threadId,
       turnId: turn,
       itemId: "r1",
@@ -245,7 +245,7 @@ describe("live reasoning and plan cards", () => {
       threadId: THREAD.threadId,
       turnId: turn,
       explanation: null,
-      steps: [
+      plan: [
         { step: "读取规格", status: "completed" },
         { step: "实现卡片", status: "inProgress" },
         { step: "补测试", status: "pending" },
@@ -262,7 +262,7 @@ describe("live reasoning and plan cards", () => {
       threadId: THREAD.threadId,
       turnId: turn,
       explanation: null,
-      steps: [
+      plan: [
         { step: "读取规格", status: "completed" },
         { step: "实现卡片", status: "completed" },
         { step: "补测试", status: "inProgress" },

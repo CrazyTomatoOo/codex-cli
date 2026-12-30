@@ -1,6 +1,6 @@
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
 
-import { OSC133_PROMPT_START, type Palette, bold, defaultPalette } from "../../render/styles.js";
+import { OSC133_PROMPT_START, type Palette, bold, defaultPalette, dim } from "../../render/styles.js";
 
 /**
  * A user message, rendered bare: an accent bar and a bold role line, no box.
@@ -13,19 +13,37 @@ import { OSC133_PROMPT_START, type Palette, bold, defaultPalette } from "../../r
 export class UserMessageCard implements Component {
   private readonly text: string;
   private readonly roleLabel: string;
-  private readonly badge: string | null;
   private readonly palette: Palette;
+  private readonly steer: boolean;
+  private readonly badge: string | null;
+  private sending: boolean;
   private cache: { width: number; lines: readonly string[] } | undefined;
 
-  constructor(text: string, options: { roleLabel?: string; palette?: Palette; badge?: string | null } = {}) {
+  constructor(
+    text: string,
+    options: { roleLabel?: string; palette?: Palette; steer?: boolean; sending?: boolean; badge?: string | null } = {},
+  ) {
     this.text = text;
     this.roleLabel = options.roleLabel ?? "You";
-    this.badge = options.badge ?? null;
     this.palette = options.palette ?? defaultPalette;
+    this.steer = options.steer ?? false;
+    this.sending = options.sending ?? false;
+    this.badge = options.badge ?? null;
   }
 
   get body(): string {
     return this.text;
+  }
+
+  get isSending(): boolean {
+    return this.sending;
+  }
+
+  /** Confirms the message: drops the transient `发送中` marker and keeps the steer badge. */
+  markSent(): void {
+    if (!this.sending) return;
+    this.sending = false;
+    this.cache = undefined;
   }
 
   /** Drops the per-width cache; streamed content is immutable, so this is only for theme changes. */
@@ -47,8 +65,11 @@ export class UserMessageCard implements Component {
     const contentWidth = Math.max(1, width - visibleWidth(bar));
     const pad = (line: string): string => truncateToWidth(line, width, "", true);
 
-    const badge = this.badge === null || this.badge === "" ? "" : `  ${this.palette.accent(this.badge)}`;
-    const lines: string[] = [pad(`${OSC133_PROMPT_START}${bar}${bold(this.roleLabel)}${badge}`)];
+    let header = `${OSC133_PROMPT_START}${bar}${bold(this.roleLabel)}`;
+    const badge = this.badge ?? (this.steer ? "插话" : null);
+    if (badge !== null && badge !== "") header += `  ${this.palette.accent(badge)}`;
+    if (this.sending) header += `  ${dim("发送中")}`;
+    const lines: string[] = [pad(header)];
     for (const sourceLine of this.text.split("\n")) {
       if (sourceLine === "") {
         lines.push(pad(bar));

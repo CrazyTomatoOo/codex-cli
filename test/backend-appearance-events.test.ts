@@ -155,7 +155,7 @@ describe("notification projection for live cards", () => {
     });
 
     assert.deepEqual(events, [
-      { type: "reasoning-summary-part", threadId, turnId: "turn-1", itemId: "r1", summaryIndex: 1 },
+      { type: "reasoning-summary-part-added", threadId, turnId: "turn-1", itemId: "r1", summaryIndex: 1 },
       { type: "reasoning-summary-delta", threadId, turnId: "turn-1", itemId: "r1", summaryIndex: 1, delta: "thinking" },
       { type: "reasoning-text-delta", threadId, turnId: "turn-1", itemId: "r1", contentIndex: 0, delta: "raw" },
     ]);
@@ -204,13 +204,13 @@ describe("notification projection for live cards", () => {
         threadId,
         turnId: "turn-1",
         explanation: "why",
-        steps: [
+        plan: [
           { step: "done", status: "completed" },
           { step: "doing", status: "inProgress" },
         ],
       },
       { type: "token-usage", threadId, usedTokens: 45200, totalTokens: 272000 },
-      { type: "compacted", threadId },
+      { type: "thread-compacted", threadId, turnId: "turn-1" },
     ]);
   });
 

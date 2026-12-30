@@ -28,14 +28,33 @@ export interface McpImagePayload {
 
 export type CommandExecutionStatus = "inProgress" | "completed" | "failed" | "declined";
 
-/**
- * The parts of a protocol item the timeline renders.
- *
- * `raw` carries the original protocol item for the session data layer; the typed fields are
- * the render-ready projection. User/agent items keep their original shape unchanged.
- */
+/** Protocol-shaped user input. Kept here so the UI seam speaks the wire vocabulary. */
+export type UserInput =
+  | { readonly type: "text"; readonly text: string; readonly text_elements: readonly unknown[] }
+  | { readonly type: "localImage"; readonly path: string };
+
+export interface StartTurnInput {
+  readonly text: string;
+  /** Defaults to a single text item built from `text`. */
+  readonly input?: readonly UserInput[];
+  readonly clientUserMessageId?: string;
+}
+
+export interface SteerTurnInput {
+  readonly expectedTurnId: string;
+  readonly clientUserMessageId: string;
+  readonly input: readonly UserInput[];
+}
+
+/** The parts of a protocol item the first vertical slice renders. */
 export type StreamItem =
-  | { readonly kind: "user-message"; readonly id: string; readonly text: string }
+  | {
+      readonly kind: "user-message";
+      readonly id: string;
+      readonly text: string;
+      /** Echoed `clientUserMessageId` for optimistic steer cards. */
+      readonly clientId?: string;
+    }
   | { readonly kind: "agent-message"; readonly id: string; readonly text: string }
   | {
       readonly kind: "reasoning";
@@ -85,6 +104,7 @@ export type StreamItem =
       readonly kind: "other";
       readonly id: string;
       readonly itemType: string;
+      /** Raw protocol item, forwarded so the session store keeps full fidelity. */
       readonly raw?: Readonly<Record<string, unknown>>;
     };
 
@@ -99,8 +119,10 @@ export type BackendEvent =
       readonly turnId: string;
       readonly status: TurnTerminalStatus;
       readonly errorMessage?: string;
-      /** Extra diagnostics (codexErrorInfo / additionalDetails) for the error card. */
-      readonly errorDetails?: string;
+      readonly errorDetails?: {
+        readonly codexErrorInfo?: string;
+        readonly additionalDetails?: string;
+      };
     }
   | { readonly type: "item-started"; readonly threadId: string; readonly turnId: string; readonly item: StreamItem }
   | { readonly type: "item-completed"; readonly threadId: string; readonly turnId: string; readonly item: StreamItem }
@@ -111,8 +133,11 @@ export type BackendEvent =
       readonly itemId: string;
       readonly delta: string;
     }
+  | { readonly type: "warning"; readonly message: string }
+  | { readonly type: "error"; readonly message: string; readonly willRetry: boolean }
+  | { readonly type: "thread-compacted"; readonly threadId: string; readonly turnId: string }
   | {
-      readonly type: "reasoning-summary-part";
+      readonly type: "reasoning-summary-part-added";
       readonly threadId: string;
       readonly turnId: string;
       readonly itemId: string;
@@ -142,14 +167,18 @@ export type BackendEvent =
       readonly delta: string;
     }
   | {
+      readonly type: "file-change-patch-updated";
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly itemId: string;
+      readonly changes: readonly unknown[];
+    }
+  | {
       readonly type: "plan-updated";
       readonly threadId: string;
       readonly turnId: string;
       readonly explanation: string | null;
-      readonly steps: readonly {
-        readonly step: string;
-        readonly status: "pending" | "inProgress" | "completed";
-      }[];
+      readonly plan: readonly unknown[];
     }
   | {
       readonly type: "token-usage";
@@ -157,9 +186,6 @@ export type BackendEvent =
       readonly usedTokens: number;
       readonly totalTokens: number;
     }
-  | { readonly type: "compacted"; readonly threadId: string }
-  | { readonly type: "warning"; readonly message: string }
-  | { readonly type: "error"; readonly message: string; readonly willRetry: boolean }
   | {
       readonly type: "backend-exited";
       readonly expected: boolean;
@@ -168,6 +194,27 @@ export type BackendEvent =
     };
 
 export type BackendEventListener = (event: BackendEvent) => void;
+
+/**
+ * A JSON-RPC error surfaced through the domain seam. `code` is the protocol code
+ * (`-32600` for the steer/interrupt fallbacks in `interaction-approvals-steer.md` §4).
+ */
+export class BackendRequestError extends Error {
+  readonly code: number;
+  readonly data: unknown;
+
+  constructor(code: number, message: string, data?: unknown) {
+    super(message);
+    this.name = "BackendRequestError";
+    this.code = code;
+    this.data = data;
+  }
+}
+
+/** The protocol code of a domain error, if it carries one. */
+export function backendErrorCode(error: unknown): number | undefined {
+  return error instanceof BackendRequestError ? error.code : undefined;
+}
 
 /** Options for resuming/forking an existing thread through the backend seam. */
 export interface ThreadSwitchOptions {
@@ -184,7 +231,9 @@ export interface BackendClient {
   /** `thread/fork { excludeTurns: true }`; adopts the new thread for later turns. */
   forkThread(threadId: string, options?: ThreadSwitchOptions): Promise<ThreadStartInfo>;
   /** Starts a Turn with a single text input. */
-  startTurn(input: { text: string }): Promise<{ turnId: string }>;
+  startTurn(input: StartTurnInput): Promise<{ turnId: string }>;
+  /** Adds input to an already-running Turn (`turn/steer`). */
+  steerTurn(input: SteerTurnInput): Promise<{ turnId: string }>;
   /** Interrupts the given Turn; a no-op error from the server is swallowed. */
   interruptTurn(turnId: string): Promise<void>;
   /** Escape hatch for methods without a dedicated wrapper (e.g. `thread/list`). */
