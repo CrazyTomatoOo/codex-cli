@@ -163,7 +163,18 @@ export class QuestionWizardDialog implements Component {
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     if (this.decided) return undefined;
-    if (event.type !== "click" || event.button !== "left") return undefined;
+    if (event.button !== "left") return undefined;
+
+    // Claim the press inside an interactive row so the release resolves into a click on this
+    // dialog (the same contract `queue-preview.ts` uses).
+    if (event.type === "press") {
+      const interactive =
+        this.optionRows.includes(event.y) ||
+        (event.y === this.inputRow && this.inputRow !== -1) ||
+        (event.y === this.hintRow && this.hintRow !== -1);
+      return interactive ? { handled: true } : undefined;
+    }
+    if (event.type !== "click") return undefined;
 
     const index = this.optionRows.indexOf(event.y);
     if (index !== -1) {

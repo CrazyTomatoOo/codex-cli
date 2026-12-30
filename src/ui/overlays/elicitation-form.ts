@@ -169,7 +169,11 @@ export class ElicitationFormDialog implements Component {
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     if (this.decided) return undefined;
-    if (event.type !== "click" || event.button !== "left") return undefined;
+    if (event.button !== "left") return undefined;
+    if (event.type === "press") {
+      return event.y === this.buttonRow ? { handled: true } : undefined;
+    }
+    if (event.type !== "click") return undefined;
     if (event.y !== this.buttonRow) return undefined;
     const hit = this.buttonRanges.find((range) => event.x >= range.start && event.x <= range.end);
     if (hit === undefined) return undefined;

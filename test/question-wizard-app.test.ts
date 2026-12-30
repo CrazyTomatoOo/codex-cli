@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 
 import type { BackendEvent } from "../src/backend/backend.js";
 import { createApp, type App, type AppExit, type CreateAppOptions } from "../src/ui/app.js";
@@ -508,5 +508,32 @@ describe("shared serial request queue", () => {
         },
       },
     ]);
+  });
+});
+
+describe("question wizard affordances", () => {
+  it("skips when the 跳过 affordance is clicked", async () => {
+    const harness = await makeApp();
+    const { backend, app, terminal } = harness;
+
+    backend.emit(questionRequest(30, { questions: twoOptionQuestions() }));
+    app.renderNow();
+
+    const rows = app.screenLines();
+    const hintRow = rows.findIndex((line) => stripTerminalSequences(line).includes("[跳过]"));
+    assert.ok(hintRow >= 0);
+    const titleRow = stripTerminalSequences(rows.find((line) => line.includes("╭─")) ?? "");
+    const dialogColumn = visibleWidth(titleRow.slice(0, titleRow.indexOf("╭")));
+    const stripped = stripTerminalSequences(rows[hintRow] ?? "");
+    const beforeSkip = stripped.slice(dialogColumn, stripped.indexOf("[跳过]"));
+    const x = dialogColumn + visibleWidth(beforeSkip) + 1;
+    const y = hintRow + 1;
+
+    terminal.feed(`\x1b[<0;${String(x)};${String(y)}M`);
+    terminal.feed(`\x1b[<0;${String(x)};${String(y)}m`);
+    app.renderNow();
+
+    assert.deepEqual(answers(harness), [{ requestId: 30, result: { answers: {} } }]);
+    assert.doesNotMatch(screenText(app), /Which environment/);
   });
 });

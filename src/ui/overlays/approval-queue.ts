@@ -136,7 +136,12 @@ export class ApprovalQueue {
       active.handle.hide();
     }
 
-    for (const timer of entry.timers ?? []) this.clock.clearTimeout(timer);
+    for (const timer of entry.timers ?? []) {
+      // Entries may hold a timeout, an interval or both; both clocks accept either id, and
+      // clearing twice is harmless.
+      this.clock.clearTimeout(timer);
+      this.clock.clearInterval(timer);
+    }
 
     if (!this.answered.has(key) && options.localOnly !== true) {
       this.options.backend.answerServerRequest(entry.requestId, declineResultFor(entry.kind));
