@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,7 +21,7 @@ async function openProcessBackend(env: NodeJS.ProcessEnv = {}): Promise<{ backen
     codexBin: fakeCodex,
     cwd: dir,
     logsDir: join(dir, "tui-logs"),
-    env: { ...process.env, ...env },
+    env: { ...process.env, FAKE_CODEX_PID_FILE: join(dir, "pids.txt"), ...env },
     gracefulExitMs: 500,
   });
   supervisors.push(supervisor);
@@ -64,6 +65,9 @@ describe("CodexBackend over a real child process", () => {
     });
     const pid = supervisor.pid;
     assert.ok(pid !== undefined);
+    const spawned = readFileSync(join(tempDirs.at(-1) ?? "", "pids.txt"), "utf8").trim().split("\n");
+    assert.equal(spawned.length, 1, "exactly one app-server child is spawned per backend");
+    assert.equal(Number(spawned[0]), pid);
 
     const info = await backend.startThread();
     assert.equal(info.historyMode, "paginated");
