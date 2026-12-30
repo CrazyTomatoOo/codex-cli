@@ -191,8 +191,12 @@ function baselineA(assertions: Assertions): void {
     };
 
     const lines = document.render(CONTENT_WIDTH).length;
+    // The spec counts every mounted child ("组件"), i.e. 3 cards + 3 separators per Turn.
     const cards = turns * 3;
-    console.log(`\n-- ${String(turns)} 轮 / ${String(cards)} 卡片组件 / ${String(lines)} 视觉行`);
+    const components = turns * 6;
+    console.log(
+      `\n-- ${String(turns)} 轮 / ${String(cards)} 卡片 / ${String(components)} 组件 / ${String(lines)} 视觉行`,
+    );
     frame();
     console.log(`  冷首帧（含首次高亮排版）: ${String(performance.now().toFixed(0))}ms`);
 

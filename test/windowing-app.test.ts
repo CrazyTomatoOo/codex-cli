@@ -318,3 +318,16 @@ describe("mount window: /search-full re-expands an evicted hit", () => {
     assert.ok((placeholderCount(harness.app) ?? 0) < 50, "the containing batch was expanded first");
   });
 });
+
+describe("suspend guard", () => {
+  it("intercepts raw-mode Ctrl+Z and explains that suspending is unsupported", async () => {
+    const harness = await makeApp();
+    harness.terminal.feed("\x1a");
+    harness.app.renderNow();
+
+    // The toast names the two supported exits and never suspends the process.
+    assert.match(screenText(harness.app), /不支持挂起运行/u);
+    assert.match(screenText(harness.app), /\/quit/u);
+    assert.match(screenText(harness.app), /Ctrl\+C/u);
+  });
+});

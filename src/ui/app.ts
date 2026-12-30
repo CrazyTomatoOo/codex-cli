@@ -391,7 +391,14 @@ class TuiApp implements App {
       // One dim, non-modal line in the footer: the built-in search only sees rendered rows.
       onOpen: () => {
         this.searchHintActive = true;
-        this.updateFooter({ transient: dim(SEARCH_SCOPE_HINT) });
+        // The built-in index only sees rows currently rendered in `scrollContentLines`, so a
+        // collapsed window must be explained instead of silently searched (spec §2.4).
+        const evicted = this.evictedTurnCount();
+        const hint =
+          evicted === 0
+            ? SEARCH_SCOPE_HINT
+            : `${SEARCH_SCOPE_HINT} · 上方 ${String(evicted)} 个较早 Turn 已收起，先点顶部占位条展开`;
+        this.updateFooter({ transient: dim(hint) });
       },
     });
 
@@ -482,7 +489,9 @@ class TuiApp implements App {
       pins: this.pins,
       requestRender: () => this.requestRender(),
       openFullView: (document) => this.openFullView(document),
-      viewportRows: () => this.options.terminal.rows,
+      // A non-TTY `rows` is `undefined`; `Math.floor(undefined * 0.5)` would make every image
+      // card's cache key `NaN` and re-render it on every frame (KNOWN-DEFECTS #3).
+      viewportRows: () => this.options.terminal.rows ?? 24,
       // Card pin toggles are height-changing local actions: route them through the same
       // capture/restore transaction the timeline uses (spec §3.1).
       anchoredChange: (mutate) => this.runCardAnchoredChange(mutate),
@@ -1955,9 +1964,7 @@ class TuiApp implements App {
   private evictMountedTurns(turnIds: readonly string[]): void {
     const width = this.documentWidth();
     const before = this.documentLineCount(width);
-    let evictedIds: readonly string[] = [];
     let removedItemIds: readonly string[] = [];
-    let evictedItems = 0;
 
     runAnchoredChange({
       scroll: this.scrollPort(),
@@ -1965,17 +1972,13 @@ class TuiApp implements App {
       change: () => topDeltaChange(this.documentLineCount(width) - before),
       mutate: () => {
         if (this.historyTimeline === undefined) {
-          const outcome = this.evictLiveTurns(turnIds, width);
-          removedItemIds = outcome.itemIds;
-          evictedItems = outcome.evicted;
-          evictedIds = [...this.liveEvictedTurnIds];
+          removedItemIds = this.evictLiveTurns(turnIds, width).itemIds;
         } else {
           const snapshots = this.historyTimeline.mountSnapshots(width);
           removedItemIds = snapshots
             .filter((snapshot) => turnIds.includes(snapshot.turnId))
             .flatMap((snapshot) => snapshot.itemIds ?? []);
           this.historyTimeline.evictTurns(turnIds);
-          evictedIds = this.historyTimeline.evictedTurnIds();
         }
         // The evicted region can only be re-fetched through the cursor the session had when
         // the collapse happened; the data layer normally still holds the turns.
@@ -1988,8 +1991,6 @@ class TuiApp implements App {
     if (this.cardContext.selectedId !== null && removedItemIds.includes(this.cardContext.selectedId)) {
       this.cardContext.selectedId = null;
     }
-    void evictedItems;
-    void evictedIds;
     this.requestRender();
   }
 
@@ -2733,7 +2734,9 @@ class TuiApp implements App {
       store: this.session,
       pager: this.pager,
       cardContext: this.cardContext,
-      scroll: () => this.scroll,
+      // The port also settles the document height before a compensation, so a sliced mount or
+      // a page insert that grows the timeline is not clamped to the previous height.
+      scroll: () => this.scrollPort(),
       requestRender: () => this.requestRender(),
       toast: (message) => this.flash(message),
       openImageViewer: (source) => this.openImageViewer(source),
