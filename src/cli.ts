@@ -22,6 +22,7 @@ import { type Clock, systemClock } from "./clock.js";
 import { readTuiConfig, resolveConfigHome } from "./config/toml-config.js";
 import { readGitBranch } from "./git-info.js";
 import { createApp } from "./ui/app.js";
+import { installSuspendGuard } from "./ui/suspend-guard.js";
 import { readPackageVersion } from "./version.js";
 
 const DEFAULT_CODEX_BIN = "codex";
@@ -180,13 +181,20 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<nu
       gate.warning === undefined ? [] : [{ level: "warning", text: gate.warning }],
     tuiConfig: loadedConfig.config,
     configHome,
+    keybindings: loadedConfig.keybindingsRaw,
     codexVersion: gate.version ?? null,
     ...(isConnectionControl(backend) ? { connection: backend } : {}),
     termProgram: env.TERM_PROGRAM,
   });
 
-  const exit = await app.start();
-  return exit.code;
+  // `Ctrl+Z` must never leave the alt screen half-suspended (ticket #27).
+  const disposeSuspendGuard = installSuspendGuard({ notify: (message) => app.notify(message) });
+  try {
+    const exit = await app.start();
+    return exit.code;
+  } finally {
+    disposeSuspendGuard();
+  }
 }
 
 /** Default backend: one supervised child in its own process group, one RPC connection. */

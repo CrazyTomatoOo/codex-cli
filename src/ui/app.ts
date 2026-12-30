@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdir } from "node:fs/promises";
+import { copyFile, mkdir, readFile } from "node:fs/promises";
 import { basename, resolve } from "node:path";
 
 import {
+  CombinedAutocompleteProvider,
   Container,
   Editor,
   Markdown,
@@ -16,8 +17,10 @@ import {
   type EditorTheme,
   type OverlayHandle,
   type SelectListTheme,
+  setKeybindings,
   type Terminal,
   type TuiInputListener,
+  type TuiInputListenerResult,
 } from "@earendil-works/pi-tui";
 
 import { clipboardSuccessMessage, writeClipboardText, type ClipboardDeps, type ClipboardResult } from "../clipboard.js";
@@ -51,6 +54,7 @@ import { createClipboardReader, writeClipboardImage, type ClipboardImage, type C
 import { type Clock, systemClock, type TimerId } from "../clock.js";
 import {
   DEFAULT_TUI_CONFIG,
+  readKeybindings,
   writeTuiConfig,
   type CardStyle,
   type ContextIndicator,
@@ -67,7 +71,7 @@ import {
   type DensityPreset,
 } from "./density.js";
 import { type Palette, dim } from "../render/styles.js";
-import { createCardContext, type CardContext, type FullViewDocument } from "./cards/base-card.js";
+import { BaseCard, createCardContext, type CardContext, type FullViewDocument } from "./cards/base-card.js";
 import { AttachmentChipBar, AttachmentStore, type ImageAttachment } from "./chips.js";
 import { CommandCard } from "./cards/command.js";
 import { ImageCard, type ImageSource, type ImageViewerSource } from "./cards/image.js";
@@ -95,7 +99,12 @@ import {
 } from "./export/export-path.js";
 import { buildSessionMarkdown, type ExportMeta } from "./export/markdown-export.js";
 import { ExportHistoryLoader, exportProgressMessage } from "./export/history-loader.js";
-import { dispatchScopedAction, SEARCH_RESULT_SCOPE } from "./keybinding-actions.js";
+import {
+  CUSTOM_KEYBINDING_ACTIONS,
+  dispatchScopedAction,
+  SEARCH_RESULT_SCOPE,
+  type KeybindingAction,
+} from "./keybinding-actions.js";
 import { findPromptJumpTarget } from "./prompt-jump.js";
 import { searchSessionFull, type FullSearchResult } from "./search-full.js";
 import { openExternalUrl, openLocalFile } from "./open-external.js";
@@ -116,7 +125,20 @@ import { ReadOnlyBanner } from "./read-only-banner.js";
 import { SuspendedBanner } from "./suspended-banner.js";
 import { ConnectionBanner, type BannerAction, type ConnectionBannerState } from "./connection-banner.js";
 import { trackTerminalFocus } from "./terminal-focus.js";
-import { findSlashCommand, isQuitCommand, parseSlashCommand } from "./slash-commands.js";
+import {
+  buildSlashCommandCandidates,
+  createModelCompletions,
+  findSlashCommand,
+  SLASH_COMMANDS,
+} from "./slash-commands.js";
+import { parseCommandInput, unknownCommandMessage, type ParsedCommand } from "./command-parse.js";
+import { resolveKeybindings, type ResolvedKeybindings } from "./keybindings.js";
+import { routePriorityKey, type GlobalInputHost } from "./input-priority.js";
+import { CardSelection } from "./card-mode.js";
+import { EditorClickRegion } from "./editor-region.js";
+import { HelpOverlay } from "./help-overlay.js";
+import { LogsOverlay } from "./overlays/logs.js";
+import { ModelPickerOverlay } from "./overlays/model-picker.js";
 import { ThemeManager } from "../render/theme-manager.js";
 
 /**
@@ -153,6 +175,8 @@ export interface CreateAppOptions {
   tuiConfig?: TuiConfig;
   /** When set, appearance switches are written back to `$CODEX_HOME/tui.toml`. */
   configHome?: string;
+  /** Raw top-level `[keybindings]` table; validated here and never fatal (ticket #27). */
+  keybindings?: unknown;
   /** Window for the idle double-Ctrl+C exit, default 2000ms. */
   doubleCtrlCWindowMs?: number;
   /** Clipboard seams; tests inject a fake so nothing touches the real system clipboard. */
@@ -187,6 +211,8 @@ export interface App {
   renderNow(): void;
   /** Rows of the last frame, ANSI included. */
   screenLines(): string[];
+  /** Non-fatal bottom-line message (the `SIGTSTP` guard uses it through the CLI). */
+  notify(message: string): void;
 }
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
@@ -273,6 +299,7 @@ class TuiApp implements App {
   private readOnly = false;
   private pickerOverlay: OverlayHandle | undefined;
   private conflictOverlay: OverlayHandle | undefined;
+  private conflictInstance: ConflictDialog | undefined;
 
   private readonly altSearch: BuiltInSearchBridge;
   private searchInputOverlay: OverlayHandle | undefined;
@@ -296,6 +323,22 @@ class TuiApp implements App {
   private transient: string | null = null;
   private shuttingDown = false;
   private started = false;
+  private keybindingsState: ResolvedKeybindings;
+  private readonly keybindingWarnings: readonly string[];
+  private readonly cardSelection = new CardSelection();
+  private helpOverlay: OverlayHandle | undefined;
+  private helpInstance: HelpOverlay | undefined;
+  private helpReturnToCards = false;
+  private logsOverlay: OverlayHandle | undefined;
+  private logsInstance: LogsOverlay | undefined;
+  private modelPickerOverlay: OverlayHandle | undefined;
+  private modelPickerInstance: ModelPickerOverlay | undefined;
+  /** Session-level `/model` override for subsequent `turn/start`; never written to config. */
+  private modelOverride: string | undefined;
+  /** `/resume` text kept for the conflict path (`keybindings-and-commands.md` §5.2). */
+  private pendingCommandText: string | undefined;
+  /** The draft restored for the conflict dialog; cleared when the dialog resolves. */
+  private restoredCommandText: string | undefined;
 
   constructor(options: CreateAppOptions) {
     this.options = options;
@@ -336,6 +379,12 @@ class TuiApp implements App {
     this.pager = new HistoryPager({ port: options.backend, store: this.session });
     this.readOnlyBanner = new ReadOnlyBanner();
 
+    // §1: the single manager exists **before** any component. `Editor` and the alt screen's
+    // built-in listeners both call `getKeybindings()`, so they must see the same config.
+    this.keybindingsState = resolveKeybindings(options.keybindings);
+    setKeybindings(this.keybindingsState.manager);
+    this.keybindingWarnings = [...this.keybindingsState.warnings];
+
     this.openUrlHandler = options.openUrl ?? ((url: string) => void openExternalUrl(url));
     this.tui = new TuiAltScreen(this.focusTracker.terminal, false, undefined, {
       mouse: true,
@@ -357,6 +406,19 @@ class TuiApp implements App {
 
     this.editor = new Editor(this.tui, buildEditorTheme(this.palette), { paddingX: 1 });
     this.editor.onSubmit = (text) => this.handleSubmit(text);
+    // §5: the command table as pi-tui `SlashCommand`s, so Enter confirms a candidate natively
+    // and `Tab` still runs the Editor's own completion machinery.
+    this.editor.setAutocompleteProvider(
+      new CombinedAutocompleteProvider(
+        buildSlashCommandCandidates({
+          customThemeNames: Object.keys(this.tuiConfig.themes),
+          modelCompletions: createModelCompletions({
+            list: async () => (await this.listModels()).map((model) => model.value),
+          }),
+        }),
+        options.cwd,
+      ),
+    );
     this.approvals = new ApprovalQueue({
       host: this.tui,
       editor: this.editor,
@@ -460,7 +522,7 @@ class TuiApp implements App {
         { component: this.connectionBanner, basis: "auto", shrink: 0 },
         { component: this.chips, basis: "auto", shrink: 0 },
         { component: new Spacer(1), basis: "auto", shrink: 0 },
-        { component: this.editor, basis: "auto", shrink: 0 },
+        { component: new EditorClickRegion(this.editor, () => this.handleEditorClick()), basis: "auto", shrink: 0 },
         { component: this.footer, basis: "auto", shrink: 0 },
       ],
       { gap: 0 },
@@ -495,6 +557,13 @@ class TuiApp implements App {
     this.tui.start();
     for (const notice of this.options.startupNotices ?? []) this.tui.flash(notice.text);
     for (const warning of this.themeManager.warnings) this.tui.flash(warning);
+    if (this.keybindingWarnings.length > 0) {
+      // §6.2: log every detail and show exactly one non-fatal toast pointing at `/logs`.
+      for (const warning of this.keybindingWarnings) this.options.backend.log(`# keybindings: ${warning}`);
+      this.tui.flash(
+        `快捷键配置有 ${String(this.keybindingWarnings.length)} 处问题已忽略并回退，详情见 /logs`,
+      );
+    }
     this.tui.requestRender();
     return this.exitPromise;
   }
@@ -511,10 +580,12 @@ class TuiApp implements App {
 
   /** Runs before focus forwarding, so Ctrl+C never reaches the Editor. */
   private readonly handleInput: TuiInputListener = (data) => {
+    const keys = this.keybindingsState.manager;
+
     // `codex.defer-request` works in both directions and must be checked before the modal
     // branch: with a dialog up it suspends (hide + focus the Editor), with one suspended it
     // restores it (`keybindings-and-commands.md` §4.1, `interaction-approvals-steer.md` §3).
-    if (matchesKey(data, DEFER_REQUEST_KEY)) {
+    if (keys.matches(data, "codex.defer-request")) {
       if (this.approvals.toggleDefer() !== "none") {
         this.requestRender();
         return { consume: true };
@@ -522,10 +593,18 @@ class TuiApp implements App {
       return undefined;
     }
 
+    // `codex.help-open` toggles the panel even while it owns focus (`F1` twice = closed).
+    if (this.helpOverlay !== undefined && keys.matches(data, "codex.help-open")) {
+      this.closeHelp();
+      return { consume: true };
+    }
+
     // Scoped search-result actions fire only while that overlay owns focus. The Editor keeps
     // its global Enter: `codex.search-next-full` is never registered outside this scope.
     if (this.searchResultOverlay !== undefined && this.searchResultOverlay.isFocused()) {
-      const action = dispatchScopedAction(SEARCH_RESULT_SCOPE, data);
+      // Effective keys come from the manager, so rebinding these scoped actions (or a
+      // `/reload-keys`) is honoured even though the action table itself is static.
+      const action = dispatchScopedAction(SEARCH_RESULT_SCOPE, data, matchesKey, this.effectiveActions(SEARCH_RESULT_SCOPE));
       if (action === "codex.search-next-full") {
         this.moveFullSearch(1);
         return { consume: true };
@@ -540,55 +619,85 @@ class TuiApp implements App {
       }
     }
 
-    // Modal priority (#21 owns the full tree): while an overlay/picker holds focus, Esc and
-    // Ctrl+C belong to that component's minimum-negative rule, not to the global slice.
+    // Modal overlays own the keyboard. Esc/Ctrl+C still go through the one priority tree so a
+    // live mouse selection wins, an app-owned reader closes, and the approval/question/
+    // elicitation dialogs apply their own minimum-negative rule (§3.1/§3.2).
     if (this.tui.hasOverlay()) {
-      // Global layer 1 (`keybindings-and-commands.md` §3.1): an active mouse selection wins
-      // over the modal's Esc; everything else falls through to the focused dialog component,
-      // which applies its own minimum-negative rule.
-      if (matchesKey(data, "ctrl+c") && this.tui.hasActiveSelection()) {
-        void this.tui.copyActiveSelectionToClipboard();
-        this.tui.resetTextSelection();
-        this.flash("已复制选中内容");
-        return { consume: true };
-      }
-      if (matchesKey(data, "ctrl+c") && this.altSearch.isOpen()) {
-        // `keybindings-and-commands.md` §3.1(2): a Ctrl+C in the built-in search closes it
-        // and never exits the TUI.
-        this.altSearch.close();
-        this.requestRender();
-        return { consume: true };
-      }
+      const result = routePriorityKey(data, this.priorityHost());
       if (!matchesKey(data, "ctrl+c")) this.lastCtrlCAt = undefined;
-      return undefined;
+      return result;
     }
-    if (this.searchHintActive && !this.altSearch.isOpen()) {
-      this.searchHintActive = false;
-      if (this.transient === null) this.updateFooter({ transient: null });
-    }
-    if (matchesKey(data, "f5")) {
-      this.cycleDensity();
+
+    // Card selection mode owns the keyboard until `Esc` / `Ctrl+O` hands it back.
+    if (this.cardSelection.isActive) return this.handleCardModeInput(data);
+
+    // §5.1: with the completion menu open, Enter **confirms the candidate** and does not
+    // submit. pi-tui itself submits a slash-command name completion on the same Enter, so the
+    // app applies the selected item (the Editor's own Tab path) and consumes the key; the
+    // next Enter runs the command / submits the text.
+    if (
+      this.editor.isShowingAutocomplete() &&
+      (keys.matches(data, "tui.input.submit") || keys.matches(data, "tui.select.confirm"))
+    ) {
+      // A complete, valid command name is not a candidate: Enter executes it (so `/quit` is
+      // still a single keypress). Only a prefix needs the extra Enter to confirm.
+      if (this.isFullyTypedCommand()) {
+        const draft = this.editor.getExpandedText();
+        this.editor.setText("");
+        this.handleSubmit(draft);
+        return { consume: true };
+      }
+      this.editor.handleInput("\t");
       return { consume: true };
     }
+
+    // §5.2 escape hatch: the Editor trims the text it hands to `onSubmit`, which would erase
+    // the deliberate leading space. Detect it from the live draft and submit it ourselves.
+    if (
+      keys.matches(data, "tui.input.submit") &&
+      !this.editor.isShowingAutocomplete() &&
+      this.editorDraftHasLeadingSpaceBeforeSlash()
+    ) {
+      const draft = this.editor.getExpandedText();
+      this.editor.setText("");
+      this.handleSubmit(draft);
+      return { consume: true };
+    }
+
     if (matchesKey(data, "ctrl+v")) {
       // Consume immediately: the clipboard read is async. Text falls back to an explicit
       // insert, so the event is neither swallowed nor pasted a second time by the Editor.
       void this.pasteClipboard();
       return { consume: true };
     }
-    const result = routeGlobalKey(data, {
-      activeTurnId: this.turns.activeTurnId,
-      editorText: () => this.editor.getExpandedText().trim(),
-      clearEditorText: () => {
-        // Esc with text only clears the text: attachments (Chip bar, ticket #19) stay.
-        this.editor.setText("");
-        this.requestRender();
-      },
-      isAutocompleteOpen: () => this.editor.isShowingAutocomplete(),
-      interruptActiveTurn: () => this.interruptActiveTurn(),
-      queueInput: () => this.handleQueueKey(),
-      idleCtrlC: () => this.handleIdleCtrlC(),
-    });
+    if (this.searchHintActive && !this.altSearch.isOpen()) {
+      this.searchHintActive = false;
+      if (this.transient === null) this.updateFooter({ transient: null });
+    }
+
+    // §4.1 global actions come from the manager, so a rebind or `/reload-keys` just works.
+    if (keys.matches(data, "codex.queue-input")) {
+      this.handleQueueKey();
+      return { consume: true };
+    }
+    if (keys.matches(data, "codex.help-open")) {
+      this.openHelp(false);
+      return { consume: true };
+    }
+    if (keys.matches(data, "codex.card-mode-enter")) {
+      this.toggleCardMode();
+      return { consume: true };
+    }
+    if (keys.matches(data, "codex.open-card-full")) {
+      this.openSelectedCardFullView();
+      return { consume: true };
+    }
+    if (keys.matches(data, "codex.density-cycle")) {
+      this.cycleDensity();
+      return { consume: true };
+    }
+
+    const result = routePriorityKey(data, this.priorityHost());
 
     // Any key other than Ctrl+C breaks the "two consecutive presses" reading of the exit.
     if (!matchesKey(data, "ctrl+c")) this.lastCtrlCAt = undefined;
@@ -699,13 +808,18 @@ class TuiApp implements App {
 
   private handleSubmit(raw: string): void {
     if (this.shuttingDown) return;
-    const text = raw.trim();
-    if (text === "" && this.attachments.size === 0) return;
 
-    if (text.startsWith("/")) {
-      this.handleSlashCommand(text);
+    // §5.2: only a line that starts with `/` is a command. A deliberate leading space is the
+    // escape hatch for sending `/`-prefixed text to the model, so it must not be parsed here.
+    this.pendingCommandText = undefined;
+    const command = parseCommandInput(raw);
+    if (command !== undefined) {
+      this.handleSlashCommand(command, raw.trim());
       return;
     }
+
+    const text = raw.trim();
+    if (text === "" && this.attachments.size === 0) return;
 
     if (this.readOnly) {
       this.flash("只读模式不可发送消息（可输入 /resume 切换或 /fork 分叉）");
@@ -725,84 +839,557 @@ class TuiApp implements App {
     void this.startTurn(text, { attachments: [...this.attachments.attachments] });
   }
 
-  private handleSlashCommand(text: string): void {
-    const parsed = parseSlashCommand(text);
-    if (!parsed) return;
+  /**
+   * Executes one parsed command. The Editor already cleared itself on submit, so a command
+   * that fails a precondition must restore the text (`/export` on an existing file,
+   * `/resume` on a conflict, and any unknown command).
+   */
+  private handleSlashCommand(command: ParsedCommand, raw: string): void {
+    const spec = findSlashCommand(command.name);
+    if (spec === undefined) {
+      this.flash(unknownCommandMessage(command.name));
+      this.restoreDraft(raw);
+      return;
+    }
 
-    const spec = findSlashCommand(parsed.name);
-    if (!spec) {
-      this.flash(`未知命令：/${parsed.name}`);
-      return;
+    const args = command.args;
+    switch (spec.name) {
+      case "quit":
+        if (args.length === 0) this.requestShutdown(0, "slash-quit");
+        return;
+      case "theme":
+        this.handleThemeCommand(args);
+        return;
+      case "card-style":
+        this.handleCardStyleCommand(args);
+        return;
+      case "context-style":
+        this.handleContextStyleCommand(args);
+        return;
+      case "density":
+        this.handleDensityCommand(args);
+        return;
+      case "reset-pins": {
+        const cleared = this.pins.clearAll();
+        this.invalidateTimeline();
+        this.flash(`已清除 ${String(cleared)} 张卡片的固定状态`);
+        return;
+      }
+      case "expand-all":
+        this.pinAllCards("pinned-open");
+        return;
+      case "collapse-all":
+        this.pinAllCards("pinned-closed");
+        return;
+      case "model":
+        this.handleModelCommand(args);
+        return;
+      case "new":
+        void this.startNewSession();
+        return;
+      case "resume":
+        // The conflict path restores `raw` once the backend reports the writer conflict.
+        this.pendingCommandText = raw;
+        this.handleResumeCommand(args);
+        return;
+      case "search":
+        this.handleSearchCommand(args);
+        return;
+      case "search-full":
+        this.handleSearchFullCommand(args);
+        return;
+      case "prompt-prev":
+        this.jumpPrompt(-1);
+        return;
+      case "prompt-next":
+        this.jumpPrompt(1);
+        return;
+      case "export":
+        void this.handleExportCommand(args);
+        return;
+      case "export-clipboard":
+        void this.runExport({
+          toClipboard: true,
+          args: { path: undefined, compact: false, images: false, force: false },
+        });
+        return;
+      case "fork":
+        void this.forkCurrentSession();
+        return;
+      case "reconnect":
+        this.handleReconnectCommand();
+        return;
+      case "retry":
+        this.handleRetryCommand();
+        return;
+      case "reload-keys":
+        void this.reloadKeybindings();
+        return;
+      case "logs":
+        void this.showLogs();
+        return;
+      case "help":
+        this.openHelp(this.cardSelection.isActive);
+        return;
+      default:
+        return;
     }
-    if (isQuitCommand(spec.name)) {
-      if (parsed.args.length === 0) this.requestShutdown(0, "slash-quit");
-      return;
+  }
+
+  // ── keyboard system, card selection mode and the help panel (ticket #27) ──
+
+  /** Non-fatal bottom-line message, also used by the CLI's `SIGTSTP` guard. */
+  notify(message: string): void {
+    this.flash(message);
+  }
+
+  private effectiveActions(scope: string): readonly KeybindingAction[] {
+    return CUSTOM_KEYBINDING_ACTIONS.filter((action) => action.scope === scope).map((action) => ({
+      ...action,
+      defaultKeys: this.keybindingsState.manager.getKeys(action.id as never),
+    }));
+  }
+
+  private priorityHost(): GlobalInputHost {
+    return {
+      hasActiveSelection: () => this.tui.hasActiveSelection(),
+      copyActiveSelection: () => {
+        void this.tui.copyActiveSelectionToClipboard();
+        this.tui.resetTextSelection();
+        this.flash("已复制选中内容");
+      },
+      modalKeyDisposition: (data) => {
+        if (this.tui.hasOverlay()) {
+          if (data !== "\x03") return "deferred"; // Esc: the dialog applies its own rule.
+          return this.dismissAppOverlay() === "dismissed" ? "dismissed" : "deferred";
+        }
+        if (this.altSearch.isOpen()) {
+          this.altSearch.close();
+          this.requestRender();
+          return "dismissed";
+        }
+        return "none";
+      },
+      isCardMode: () => this.cardSelection.isActive,
+      exitCardMode: () => this.exitCardMode(),
+      hasActiveTurn: () => this.turns.activeTurnId !== null,
+      interruptActiveTurn: () => this.interruptActiveTurn(),
+      idleCtrlC: () => this.handleIdleCtrlC(),
+      isAutocompleteOpen: () => this.editor.isShowingAutocomplete(),
+      editorText: () => this.editor.getExpandedText().trim(),
+      clearEditorText: () => {
+        // Esc with text only clears the text: attachments (Chip bar) stay.
+        this.editor.setText("");
+        this.requestRender();
+      },
+    };
+  }
+
+  /**
+   * `Ctrl+C` on an app-owned overlay closes it with its own cancel semantics (§3.1-2); the
+   * approval/question/elicitation dialogs are left alone because their components already
+   * implement the exact minimum-negative rule.
+   */
+  private dismissAppOverlay(): "dismissed" | "none" {
+    if (this.helpOverlay !== undefined) {
+      this.closeHelp();
+      return "dismissed";
     }
-    if (spec.name === "theme") {
-      this.handleThemeCommand(parsed.args);
-      return;
+    if (this.logsOverlay !== undefined) {
+      this.closeLogs();
+      return "dismissed";
     }
-    if (spec.name === "card-style") {
-      this.handleCardStyleCommand(parsed.args);
-      return;
+    if (this.modelPickerOverlay !== undefined) {
+      this.modelPickerInstance?.handleInput("\x03");
+      if (this.modelPickerOverlay !== undefined) this.closeModelPicker();
+      return "dismissed";
     }
-    if (spec.name === "context-style") {
-      this.handleContextStyleCommand(parsed.args);
-      return;
+    if (this.fullViewOverlay !== undefined) {
+      this.closeFullView();
+      return "dismissed";
     }
-    if (spec.name === "density") {
-      this.handleDensityCommand(parsed.args);
-      return;
+    if (this.imageViewerOverlay !== undefined) {
+      this.closeImageViewer();
+      return "dismissed";
     }
-    if (spec.name === "reset-pins") {
+    if (this.exportTriageOverlay !== undefined) {
+      this.exportTriageInstance?.handleInput("\x03");
+      if (this.exportTriageOverlay !== undefined) this.closeExportTriage();
+      return "dismissed";
+    }
+    if (this.searchInputOverlay !== undefined) {
+      this.closeSearchInput();
+      return "dismissed";
+    }
+    if (this.searchResultOverlay !== undefined) {
+      this.closeSearchResult();
+      return "dismissed";
+    }
+    if (this.conflictOverlay !== undefined) {
+      this.conflictInstance?.handleInput("\x1b"); // Esc === cancel
+      if (this.conflictOverlay !== undefined) this.closeConflictDialog();
+      return "dismissed";
+    }
+    if (this.pickerOverlay !== undefined) {
+      this.closePicker();
+      return "dismissed";
+    }
+    if (this.themePickerOverlay !== undefined) {
+      this.themePickerInstance?.handleInput("\x03");
+      if (this.themePickerOverlay !== undefined) this.closeThemePicker();
+      return "dismissed";
+    }
+    return "none";
+  }
+
+  private mountedCards(): readonly BaseCard[] {
+    return this.timeline.children.filter((child): child is BaseCard => child instanceof BaseCard);
+  }
+
+  private findMountedCard(id: string | null): BaseCard | undefined {
+    if (id === null) return undefined;
+    return this.mountedCards().find((card) => card.id === id);
+  }
+
+  private selectedCard(): BaseCard | undefined {
+    return this.findMountedCard(this.cardSelection.selectedId);
+  }
+
+  private toggleCardMode(): void {
+    if (this.cardSelection.isActive) this.exitCardMode();
+    else this.enterCardMode();
+  }
+
+  private enterCardMode(): void {
+    const cards = this.mountedCards();
+    this.cardSelection.enter(cards.map((card) => card.id));
+    this.applyCardSelection();
+    this.updateFooter({ cardMode: true });
+    this.requestRender();
+  }
+
+  private exitCardMode(): void {
+    if (!this.cardSelection.isActive) return;
+    this.cardSelection.exit();
+    this.applyCardSelection();
+    this.updateFooter({ cardMode: false });
+    this.tui.setFocus(this.editor);
+    this.requestRender();
+  }
+
+  /** Pushes the selection into the cards (accent border + `▸`) and the focused component. */
+  private applyCardSelection(): void {
+    this.cardContext.selectedId = this.cardSelection.selectedId;
+    const card = this.selectedCard();
+    if (card !== undefined && this.cardSelection.isActive) this.tui.setFocus(card);
+    else if (this.cardSelection.isActive) this.tui.setFocus(this.editor);
+    this.invalidateTimeline();
+    this.requestRender();
+  }
+
+  /** Bare `"/name"` where `name` is a canonical command or alias (no arguments typed). */
+  private isFullyTypedCommand(): boolean {
+    const draft = this.editor.getExpandedText();
+    if (!draft.startsWith("/") || /\s/.test(draft)) return false;
+    return findSlashCommand(draft.slice(1).toLowerCase()) !== undefined;
+  }
+
+  /** True for `"  /cmd"`: whitespace before a `/` line is the send-as-text escape hatch. */
+  private editorDraftHasLeadingSpaceBeforeSlash(): boolean {
+    const draft = this.editor.getExpandedText();
+    return !draft.startsWith("/") && draft.trimStart().startsWith("/");
+  }
+
+  private handleEditorClick(): void {
+    // §2.2: one click into the input leaves card selection mode and starts typing.
+    if (this.cardSelection.isActive) this.exitCardMode();
+    this.tui.setFocus(this.editor);
+  }
+
+  private handleCardModeInput(data: string): TuiInputListenerResult {
+    const keys = this.keybindingsState.manager;
+
+    // A mouse click on a card writes `cardContext.selectedId` directly; follow it so the
+    // keyboard continues from the card the user just clicked (§2.2).
+    if (this.cardContext.selectedId !== this.cardSelection.selectedId) {
+      this.cardSelection.select(this.cardContext.selectedId);
+    }
+
+    // Esc / Ctrl+C still travel the global priority tree (selection copy → exit).
+    if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
+      return routePriorityKey(data, this.priorityHost());
+    }
+    if (keys.matches(data, "codex.card-mode-enter")) {
+      this.exitCardMode();
+      return { consume: true };
+    }
+
+    const ids = this.mountedCards().map((card) => card.id);
+    if (keys.matches(data, "codex.card-next")) {
+      this.cardSelection.next(ids);
+      this.applyCardSelection();
+      return { consume: true };
+    }
+    if (keys.matches(data, "codex.card-prev")) {
+      this.cardSelection.prev(ids);
+      this.applyCardSelection();
+      return { consume: true };
+    }
+    if (keys.matches(data, "codex.card-toggle")) {
+      this.selectedCard()?.togglePin();
+      this.invalidateTimeline();
+      this.requestRender();
+      return { consume: true };
+    }
+    if (keys.matches(data, "codex.card-full")) {
+      this.openSelectedCardFullView();
+      return { consume: true };
+    }
+    if (keys.matches(data, "codex.card-copy")) {
+      void this.copySelectedCard();
+      return { consume: true };
+    }
+    if (keys.matches(data, "codex.card-open-external")) {
+      this.openSelectedCardExternal();
+      return { consume: true };
+    }
+    if (keys.matches(data, "codex.card-reset-pins")) {
       const cleared = this.pins.clearAll();
       this.invalidateTimeline();
       this.flash(`已清除 ${String(cleared)} 张卡片的固定状态`);
+      return { consume: true };
+    }
+    if (keys.matches(data, "codex.card-help")) {
+      this.openHelp(true);
+      return { consume: true };
+    }
+
+    // §2.1: any other printable key is consumed with no action so it cannot leak anywhere.
+    if (isPrintableInput(data)) return { consume: true };
+    return undefined;
+  }
+
+  private openSelectedCardFullView(): void {
+    const card = this.selectedCard() ?? this.mountedCards()[0];
+    if (card === undefined) {
+      this.flash("没有可打开的卡片");
       return;
     }
-    if (spec.name === "new") {
-      void this.startNewSession();
+    const document = card.fullViewDocument();
+    if (document === undefined) {
+      this.flash("该卡片没有全文视图");
       return;
     }
-    if (spec.name === "resume") {
-      this.handleResumeCommand(parsed.args);
+    if (!this.cardSelection.isActive) this.cardContext.selectedId = card.id;
+    this.openFullView(document);
+  }
+
+  private async copySelectedCard(): Promise<void> {
+    const card = this.selectedCard();
+    if (card === undefined) {
+      this.flash("没有选中的卡片");
       return;
     }
-    if (spec.name === "search") {
-      this.handleSearchCommand(parsed.args);
+    const text = await card.readPlainText();
+    const result = await this.copyToClipboard(text);
+    if (result !== undefined) {
+      this.flash(clipboardSuccessMessage("卡片内容", Buffer.byteLength(text, "utf8")));
+    }
+  }
+
+  private openSelectedCardExternal(): void {
+    const card = this.selectedCard();
+    const path = card?.externalPath();
+    if (path === undefined) {
+      this.flash("该卡片没有可外部打开的对象");
       return;
     }
-    if (spec.name === "search-full") {
-      this.handleSearchFullCommand(parsed.args);
+    if (!openLocalFile(path)) this.flash(`无法打开：${path}`);
+  }
+
+  /** `/expand-all` and `/collapse-all`: every mounted normal card in one pin state. */
+  private pinAllCards(state: "pinned-open" | "pinned-closed"): void {
+    const cards = this.mountedCards();
+    for (const card of cards) card.setPin(state);
+    this.invalidateTimeline();
+    this.flash(`已${state === "pinned-open" ? "展开" : "收起"} ${String(cards.length)} 张卡片`);
+  }
+
+  // ── help panel ────────────────────────────────────────────────────────────
+
+  /** One shared `HelpOverlay` instance for `F1`, `/help` and the card-mode `?`. */
+  private openHelp(fromCards: boolean): void {
+    if (this.helpOverlay !== undefined) return;
+    const panel = new HelpOverlay({
+      theme: this.themeManager.theme as Theme,
+      keysFor: (actionId) => this.keybindingsState.manager.getKeys(actionId as never),
+      isConflicted: (actionId) => this.keybindingsState.conflictedActions.has(actionId),
+      isEditorOverride: (actionId) => this.keybindingsState.editorOverrides.has(actionId),
+      currentContext: () => (this.cardSelection.isActive ? "card-mode" : "global"),
+      commands: SLASH_COMMANDS,
+      screenRows: () => this.options.terminal.rows || 24,
+      onClose: () => this.closeHelp(),
+    });
+    this.helpInstance = panel;
+    this.helpReturnToCards = fromCards && this.cardSelection.isActive;
+    const columns = this.options.terminal.columns || 80;
+    this.helpOverlay = this.tui.showOverlay(panel, {
+      width: Math.min(96, Math.floor(columns * 0.94)),
+      maxHeight: "80%",
+      anchor: "center",
+      margin: 1,
+    });
+    this.requestRender();
+  }
+
+  private closeHelp(): void {
+    this.helpInstance?.invalidate();
+    this.helpInstance = undefined;
+    const overlay = this.helpOverlay;
+    this.helpOverlay = undefined;
+    overlay?.hide();
+    if (this.helpReturnToCards && this.cardSelection.isActive) {
+      const card = this.selectedCard();
+      if (card !== undefined) this.tui.setFocus(card);
+    } else {
+      this.tui.setFocus(this.editor);
+    }
+    this.helpReturnToCards = false;
+    this.requestRender();
+  }
+
+  // ── /reload-keys, /logs, /model ───────────────────────────────────────────
+
+  /** §6.2 hot reload: re-read, same sanitise/conflict pipeline, `setUserBindings` in place. */
+  private async reloadKeybindings(): Promise<void> {
+    const raw = this.configHome === undefined ? undefined : await readKeybindings(this.configHome);
+    const state = resolveKeybindings(raw);
+    setKeybindings(state.manager);
+    this.keybindingsState = state;
+    // The panel reads `getKeys` live; invalidate drops its render cache.
+    this.helpInstance?.invalidate();
+    this.invalidateTimeline();
+    this.requestRender();
+    const applied = Object.keys(state.userBindings).length;
+    this.flash(`已重载快捷键配置（生效 ${String(applied)} 项自定义，警告 ${String(state.warnings.length)} 条）`);
+  }
+
+  private async showLogs(): Promise<void> {
+    if (this.logsOverlay !== undefined) return;
+    const path = this.options.backend.logPath ?? `${this.configHome ?? ""}/tui-logs/app-server.log`;
+    let lines: string[] = [];
+    try {
+      const content = await readFile(path, "utf8");
+      lines = content.split(/\r?\n/).filter((line) => line !== "");
+    } catch {
+      lines = [];
+    }
+    const overlay = new LogsOverlay({
+      path,
+      lines: lines.slice(-20),
+      theme: this.themeManager.theme as Theme,
+      copyPath: (value) => {
+        void this.copyToClipboard(value).then((result) => {
+          if (result !== undefined) this.flash("已复制日志路径");
+        });
+      },
+      openPath: (value) => {
+        if (!openLocalFile(value)) this.flash(`无法打开日志文件：${value}`);
+      },
+      onClose: () => this.closeLogs(),
+    });
+    this.logsInstance = overlay;
+    this.logsOverlay = this.tui.showOverlay(overlay, {
+      width: "92%",
+      maxHeight: "80%",
+      anchor: "center",
+      margin: 1,
+    });
+    this.requestRender();
+  }
+
+  private closeLogs(): void {
+    this.logsInstance?.invalidate();
+    this.logsInstance = undefined;
+    const overlay = this.logsOverlay;
+    this.logsOverlay = undefined;
+    overlay?.hide();
+    this.tui.setFocus(this.editor);
+    this.requestRender();
+  }
+
+  private handleModelCommand(args: readonly string[]): void {
+    const requested = args[0];
+    if (requested !== undefined) {
+      this.setModelOverride(requested);
       return;
     }
-    if (spec.name === "prompt-prev") {
-      this.jumpPrompt(-1);
+    void this.openModelPicker();
+  }
+
+  /** Session-level only: subsequent `turn/start` calls carry it, `tui.toml` is untouched. */
+  private setModelOverride(model: string): void {
+    this.modelOverride = model;
+    this.updateFooter({ model });
+    this.flash(`本会话模型：${model}`);
+  }
+
+  private async openModelPicker(): Promise<void> {
+    if (this.modelPickerOverlay !== undefined) return;
+    const models = await this.listModels();
+    if (models.length === 0) {
+      this.flash("没有可用的模型列表（可直接输入 /model <modelId>）");
       return;
     }
-    if (spec.name === "prompt-next") {
-      this.jumpPrompt(1);
-      return;
+    const picker = new ModelPickerOverlay({
+      items: models,
+      theme: this.themeManager.theme as Theme,
+      onSelect: (model) => {
+        this.closeModelPicker();
+        this.setModelOverride(model);
+      },
+      onCancel: () => this.closeModelPicker(),
+    });
+    this.modelPickerInstance = picker;
+    this.modelPickerOverlay = this.tui.showOverlay(picker, {
+      width: "56%",
+      minWidth: 32,
+      maxHeight: "70%",
+      anchor: "center",
+      margin: 1,
+    });
+    this.requestRender();
+  }
+
+  private closeModelPicker(): void {
+    this.modelPickerInstance?.invalidate();
+    this.modelPickerInstance = undefined;
+    const overlay = this.modelPickerOverlay;
+    this.modelPickerOverlay = undefined;
+    overlay?.hide();
+    this.tui.setFocus(this.editor);
+    this.requestRender();
+  }
+
+  /** `model/list` ids for `/model`; a timeout or an error simply yields no candidates. */
+  private async listModels(): Promise<readonly { readonly value: string; readonly label: string; readonly description?: string }[]> {
+    let response: unknown;
+    try {
+      response = await withTimeout(this.options.backend.request("model/list", {}), 1_500);
+    } catch {
+      return [];
     }
-    if (spec.name === "export") {
-      void this.handleExportCommand(parsed.args);
-      return;
+    const data = asArray(asRecord(response)?.data) ?? [];
+    const models: { value: string; label: string; description?: string }[] = [];
+    for (const entry of data) {
+      const record = asRecord(entry);
+      const id = asString(record?.id) ?? asString(record?.model);
+      if (id === undefined || record?.hidden === true) continue;
+      const label = asString(record?.displayName) ?? id;
+      const description = asString(record?.description);
+      models.push({ value: id, label, ...(description === undefined ? {} : { description }) });
     }
-    if (spec.name === "export-clipboard") {
-      void this.runExport({ toClipboard: true, args: { path: undefined, compact: false, images: false, force: false } });
-      return;
-    }
-    if (spec.name === "fork") {
-      void this.forkCurrentSession();
-      return;
-    }
-    if (spec.name === "reconnect") {
-      this.handleReconnectCommand();
-      return;
-    }
-    if (spec.name === "retry") {
-      this.handleRetryCommand();
-    }
+    return models;
   }
 
   // ── backend → UI ──────────────────────────────────────────────────────────
@@ -1739,6 +2326,7 @@ class TuiApp implements App {
         text,
         ...(images.length === 0 ? {} : { input: buildUserInput(text, images) }),
         ...(options.clientUserMessageId === undefined ? {} : { clientUserMessageId: options.clientUserMessageId }),
+        ...(this.modelOverride === undefined ? {} : { model: this.modelOverride }),
       });
       this.turns.endStart();
       this.noteTurnStarted(turnId);
@@ -2130,16 +2718,31 @@ class TuiApp implements App {
         this.handleConflictChoice(choice, threadId);
       },
     });
+    this.conflictInstance = dialog;
     this.conflictOverlay = this.tui.showOverlay(dialog, {
       width: "72%",
       maxHeight: "60%",
       anchor: "center",
       margin: 1,
     });
+    // `/resume` could not adopt the thread: keep the original command text editable while
+    // the dialog is up (§5.2). Once it resolves the outcome is decided, so the line is
+    // cleared again instead of leaving a stale command that would re-run on the next Enter.
+    if (this.pendingCommandText !== undefined) {
+      this.restoreDraft(this.pendingCommandText);
+      this.restoredCommandText = this.pendingCommandText;
+      this.pendingCommandText = undefined;
+    }
     this.requestRender();
   }
 
   private closeConflictDialog(): void {
+    const restored = this.restoredCommandText;
+    this.restoredCommandText = undefined;
+    if (restored !== undefined && this.editor.getExpandedText().trim() === restored.trim()) {
+      this.editor.setText("");
+    }
+    this.conflictInstance = undefined;
     const overlay = this.conflictOverlay;
     this.conflictOverlay = undefined;
     overlay?.hide();
@@ -2409,7 +3012,19 @@ class TuiApp implements App {
 
   private invalidateTimeline(): void {
     for (const child of this.timeline.children) child.invalidate();
+    this.syncCardSelection();
     this.requestRender();
+  }
+
+  /**
+   * Reconciles card mode with the mounted cards: an evicted selection becomes `null` while
+   * the mode stays on (§2.2). The mount window (#26) can change the child list at any time,
+   * and every such change funnels through a timeline invalidate/render.
+   */
+  private syncCardSelection(): void {
+    if (!this.cardSelection.isActive) return;
+    this.cardSelection.sync(this.mountedCards().map((card) => card.id));
+    this.cardContext.selectedId = this.cardSelection.selectedId;
   }
 
   private async persistAppearance(): Promise<void> {
@@ -3084,4 +3699,30 @@ function classifyReconnectFailure(
     return "thread-gone";
   }
   return "other";
+}
+
+/** One printable character (no control bytes) — used by card selection's swallow rule. */
+function isPrintableInput(data: string): boolean {
+  if (data.length !== 1) return false;
+  const code = data.charCodeAt(0);
+  return code >= 0x20 && code !== 0x7f;
+}
+
+/** Bounds a best-effort request so a slow backend never blocks a UI path. */
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error("timeout"));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
 }

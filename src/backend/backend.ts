@@ -44,6 +44,8 @@ export interface StartTurnInput {
   /** Defaults to a single text item built from `text`. */
   readonly input?: readonly UserInput[];
   readonly clientUserMessageId?: string;
+  /** Session-level `/model` override for this turn and subsequent ones (never persisted). */
+  readonly model?: string;
 }
 
 export interface SteerTurnInput {

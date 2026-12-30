@@ -202,6 +202,7 @@ export class CodexBackend implements BackendClient {
       input: (input.input ?? buildUserInput(input.text)) as v2.TurnStartParams["input"],
     };
     if (input.clientUserMessageId !== undefined) params.clientUserMessageId = input.clientUserMessageId;
+    if (input.model !== undefined) params.model = input.model;
     const response = await this.rpc.request("turn/start", params);
     const turnId = asString(childRecord(response, "turn")?.id);
     if (turnId === undefined) {

@@ -558,6 +558,10 @@ export class FileChangeCard extends BaseCard {
     return rows;
   }
 
+  override externalPath(): string | undefined {
+    return this.changes[0]?.path;
+  }
+
   override handleMouse(event: Parameters<BaseCard["handleMouse"]>[0]): ReturnType<BaseCard["handleMouse"]> {
     if (event.type === "click" && event.button === "left" && event.y > 0) {
       const pinKey = this.sectionRows.get(event.y - 1);

@@ -150,6 +150,14 @@ export abstract class BaseCard implements Component {
     return undefined;
   }
 
+  /**
+   * Local file the card is about, for card-selection mode's `o` (ticket #27). Cards without
+   * an external subject return `undefined` and the app toasts instead of opening anything.
+   */
+  externalPath(): string | undefined {
+    return undefined;
+  }
+
   /** Label of the full-view action in the header (`放大` for readers that zoom instead). */
   protected fullViewLabel(): string {
     return "全文";

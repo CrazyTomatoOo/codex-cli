@@ -49,6 +49,8 @@ export interface FooterState {
   readonly rateLimits: readonly RateWindowSummary[] | null;
   readonly plan: PlanSummary | null;
   readonly contextIndicator: ContextIndicator;
+  /** Card selection mode is on: show the `选卡中` badge (ticket #27). */
+  readonly cardMode?: boolean;
 }
 
 export interface FooterOptions {
@@ -174,6 +176,7 @@ export class Footer implements Component {
     }
     if (state.plan !== null) buckets.push(this.theme.dimText(formatPlanSummary(state.plan)));
     if (state.activity === "running") buckets.push(dim(`${state.spinner} 运行中`));
+    if (state.cardMode === true) buckets.push(this.theme.accent("选卡中"));
     if (isNonEmpty(state.transient)) buckets.push(state.transient);
     return buckets.join(SEPARATOR);
   }
@@ -228,7 +231,8 @@ export class Footer implements Component {
   private activityLine(state: FooterState): string {
     const activity = state.activity === "running" ? `${state.spinner} 运行中` : "空闲";
     const thread = state.threadId === null ? "Thread —" : `Thread ${shortenThreadId(state.threadId)}`;
-    const parts = [thread, activity, state.transient].filter(isNonEmpty);
+    const badge = state.cardMode === true ? this.theme.accent("选卡中") : "";
+    const parts = [thread, activity, badge, state.transient].filter(isNonEmpty);
     return parts.join(" · ");
   }
 

@@ -71,6 +71,8 @@ export interface LoadedTuiConfig {
   readonly config: TuiConfig;
   readonly warnings: readonly string[];
   readonly path: string;
+  /** Raw top-level `[keybindings]` table, validated by `sanitizeKeybindings` (ticket #27). */
+  readonly keybindingsRaw: unknown;
 }
 
 export async function readTuiConfig(options: { configHome: string }): Promise<LoadedTuiConfig> {
@@ -84,7 +86,7 @@ export async function readTuiConfig(options: { configHome: string }): Promise<Lo
     if (!isNotFound(error)) {
       warnings.push(`无法读取 ${path}：${messageOf(error)}；已使用默认配置`);
     }
-    return { config: DEFAULT_TUI_CONFIG, warnings, path };
+    return { config: DEFAULT_TUI_CONFIG, warnings, path, keybindingsRaw: undefined };
   }
 
   let table: unknown;
@@ -92,7 +94,7 @@ export async function readTuiConfig(options: { configHome: string }): Promise<Lo
     table = parseToml(raw);
   } catch (error) {
     warnings.push(`无法解析 ${path}：${messageOf(error)}；已使用默认配置`);
-    return { config: DEFAULT_TUI_CONFIG, warnings, path };
+    return { config: DEFAULT_TUI_CONFIG, warnings, path, keybindingsRaw: undefined };
   }
 
   const root = asRecord(table);
@@ -146,7 +148,22 @@ export async function readTuiConfig(options: { configHome: string }): Promise<Lo
     },
     warnings,
     path,
+    keybindingsRaw: root?.keybindings,
   };
+}
+
+/**
+ * Re-reads only the `[keybindings]` table for `/reload-keys`. A broken/missing file simply
+ * yields `undefined` (the defaults stay in force); keybindings never block startup.
+ */
+export async function readKeybindings(configHome: string): Promise<unknown> {
+  const path = tuiConfigPath(configHome);
+  try {
+    const raw = await readFile(path, "utf8");
+    return asRecord(parseToml(raw))?.keybindings;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
