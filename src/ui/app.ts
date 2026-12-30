@@ -68,8 +68,8 @@ import { WebSearchCard } from "./cards/web-search.js";
 import { Footer, type FooterActivity, type FooterState } from "./footer.js";
 import type { PlanSummary, RateWindowSummary } from "./footer-segments.js";
 import { HistoryTimeline } from "./history-timeline.js";
-import { InterruptGate, routeGlobalKey } from "./key-routing.js";
-import { openLocalFile } from "./open-external.js";
+import { DEFER_REQUEST_KEY, InterruptGate, routeGlobalKey } from "./key-routing.js";
+import { openExternalUrl, openLocalFile } from "./open-external.js";
 import { ApprovalQueue } from "./overlays/approval-queue.js";
 import { ConflictDialog, type ConflictChoice, type ConflictVariant } from "./overlays/conflict-dialog.js";
 import { FullViewOverlay } from "./overlays/full-view.js";
@@ -81,6 +81,7 @@ import { ThemePickerOverlay, type ThemePickerItem } from "./overlays/theme-picke
 import { PinStore } from "./pins.js";
 import { RateLimitPoller } from "./rate-limits.js";
 import { ReadOnlyBanner } from "./read-only-banner.js";
+import { SuspendedBanner } from "./suspended-banner.js";
 import { findSlashCommand, isQuitCommand, parseSlashCommand } from "./slash-commands.js";
 import { ThemeManager } from "../render/theme-manager.js";
 
@@ -126,6 +127,8 @@ export interface CreateAppOptions {
   attachmentDir?: string;
   /** Force the restricted image preview even on Kitty terminals (tests / user override). */
   forceImageFallback?: boolean;
+  /** Opens web links (OSC 8 clicks and MCP URL elicitations); defaults to the OS launcher. */
+  openUrl?: (url: string) => void;
 }
 
 export interface AppExit {
@@ -184,11 +187,13 @@ class TuiApp implements App {
   private readonly approvals: ApprovalQueue;
   private readonly queue = new InputQueue();
   private readonly queuePreview: QueuePreviewBar;
+  private readonly suspendedBanner: SuspendedBanner;
   private readonly attachments = new AttachmentStore();
   private readonly chips: AttachmentChipBar;
   private readonly clipboard: ClipboardSource;
   private readonly attachmentDir: string | undefined;
   private readonly forceImageFallback: boolean;
+  private readonly openUrlHandler: (url: string) => void;
   private readonly imageCards = new Set<string>();
   private imageViewerOverlay: OverlayHandle | undefined;
   private imageViewerInstance: ImageViewerOverlay | undefined;
@@ -247,11 +252,13 @@ class TuiApp implements App {
     this.pager = new HistoryPager({ port: options.backend, store: this.session });
     this.readOnlyBanner = new ReadOnlyBanner();
 
+    this.openUrlHandler = options.openUrl ?? ((url: string) => void openExternalUrl(url));
     this.tui = new TuiAltScreen(options.terminal, false, undefined, {
       mouse: true,
       copyOnSelect: true,
       wheelScrollLines: "auto",
       scrollToEndIndicator: () => dim("↓ 回到底部"),
+      openUrl: (url) => this.openUrlHandler(url),
     });
 
     this.editor = new Editor(this.tui, buildEditorTheme(this.palette), { paddingX: 1 });
@@ -267,6 +274,7 @@ class TuiApp implements App {
       isCurrentThread: (threadId) => threadId === this.currentThread.threadId,
       getFileChanges: (itemId) => this.fileChangeCards.get(itemId)?.changes ?? [],
       clock: this.clock,
+      openUrl: (url) => this.openUrlHandler(url),
     });
 
     this.clipboard = options.clipboard ?? createClipboardReader();
@@ -282,6 +290,14 @@ class TuiApp implements App {
       },
       onClear: () => {
         this.attachments.clear();
+        this.requestRender();
+      },
+    });
+    this.suspendedBanner = new SuspendedBanner({
+      count: () => this.approvals.deferredCount,
+      theme: () => this.themeManager.theme as Theme,
+      onRestore: () => {
+        this.approvals.restoreDeferred();
         this.requestRender();
       },
     });
@@ -339,6 +355,7 @@ class TuiApp implements App {
         { component: this.scroll, basis: "auto", grow: 1 },
         { component: this.readOnlyBanner, basis: "auto", shrink: 0 },
         { component: this.queuePreview, basis: "auto", shrink: 0 },
+        { component: this.suspendedBanner, basis: "auto", shrink: 0 },
         { component: this.chips, basis: "auto", shrink: 0 },
         { component: new Spacer(1), basis: "auto", shrink: 0 },
         { component: this.editor, basis: "auto", shrink: 0 },
@@ -388,6 +405,17 @@ class TuiApp implements App {
 
   /** Runs before focus forwarding, so Ctrl+C never reaches the Editor. */
   private readonly handleInput: TuiInputListener = (data) => {
+    // `codex.defer-request` works in both directions and must be checked before the modal
+    // branch: with a dialog up it suspends (hide + focus the Editor), with one suspended it
+    // restores it (`keybindings-and-commands.md` §4.1, `interaction-approvals-steer.md` §3).
+    if (matchesKey(data, DEFER_REQUEST_KEY)) {
+      if (this.approvals.toggleDefer() !== "none") {
+        this.requestRender();
+        return { consume: true };
+      }
+      return undefined;
+    }
+
     // Modal priority (#21 owns the full tree): while an overlay/picker holds focus, Esc and
     // Ctrl+C belong to that component's minimum-negative rule, not to the global slice.
     if (this.tui.hasOverlay()) {
@@ -733,6 +761,9 @@ class TuiApp implements App {
         this.handlePlanUpdated(event);
         return;
       case "approval-request":
+        this.approvals.enqueue(event);
+        return;
+      case "user-request":
         this.approvals.enqueue(event);
         return;
       case "server-request-resolved":

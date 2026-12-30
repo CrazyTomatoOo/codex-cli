@@ -3,6 +3,13 @@ import { matchesKey } from "@earendil-works/pi-tui";
 import type { Clock } from "../clock.js";
 
 /**
+ * `codex.defer-request` default binding (`keybindings-and-commands.md` §4.1): symmetric
+ * suspend/restore of the current request modal. Handled outside this function because it
+ * must work while a modal has focus, before the overlay branch.
+ */
+export const DEFER_REQUEST_KEY = "ctrl+t";
+
+/**
  * The app's initial slice of the global `Esc` / `Ctrl+C` priority tree
  * (`keybindings-and-commands.md` §3.1/§3.2), plus the `alt+enter` queue action.
  *

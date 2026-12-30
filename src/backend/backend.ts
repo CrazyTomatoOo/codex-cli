@@ -9,6 +9,9 @@
 import type { RequestId } from "../protocol/framing.js";
 import type { ApprovalKind } from "../protocol/server-requests.js";
 
+/** Non-approval requests the TUI renders as question/elicitation modals (ticket #21). */
+export type UserRequestKind = "question" | "elicitation";
+
 /** Effective thread configuration as reported by `thread/start`. */
 export interface ThreadStartInfo {
   readonly threadId: string;
@@ -219,6 +222,19 @@ export type BackendEvent =
       readonly turnId: string;
       readonly itemId: string;
       /** Approval params verbatim (inner snake_case keys preserved). */
+      readonly params: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly type: "user-request";
+      readonly kind: UserRequestKind;
+      readonly method: string;
+      readonly requestId: RequestId;
+      readonly threadId: string;
+      /** Empty when the elicitation is not correlated with a Turn (`turnId: null`). */
+      readonly turnId: string;
+      /** Empty for elicitations: they carry an `elicitationId`, not an item id. */
+      readonly itemId: string;
+      /** Request params verbatim (snake_case keys preserved). */
       readonly params: Readonly<Record<string, unknown>>;
     }
   | {

@@ -2,13 +2,24 @@ import type { Component, OverlayHandle, OverlayOptions } from "@earendil-works/p
 
 import type { BackendClient, BackendEvent } from "../../backend/backend.js";
 import { systemClock, type Clock } from "../../clock.js";
-import { declineResultFor, PendingRequestStore, type PendingRequestEntry } from "../../backend/pending-requests.js";
+import {
+  declineResultFor,
+  PendingRequestStore,
+  type PendingRequestEntry,
+} from "../../backend/pending-requests.js";
+import {
+  emptyUserInputResult,
+  parseElicitationRequest,
+  parseUserInputRequest,
+} from "../../backend/user-questions.js";
 import type { FileChangeInput } from "../../render/diff-engine.js";
 import type { Theme } from "../../render/palette.js";
-import { ApprovalDialogBase } from "./approval-dialog.js";
 import { CommandApprovalDialog } from "./approval-command.js";
 import { FileChangeApprovalDialog } from "./approval-file-change.js";
 import { PermissionsApprovalDialog } from "./approval-permissions.js";
+import { ElicitationFormDialog } from "./elicitation-form.js";
+import { ElicitationUrlDialog } from "./elicitation-url.js";
+import { QuestionWizardDialog } from "./question-wizard.js";
 
 /**
  * The serial modal FIFO (`interaction-approvals-steer.md` §3).
@@ -26,6 +37,11 @@ export interface ApprovalModalHost {
 }
 
 export type ApprovalRequestEvent = Extract<BackendEvent, { type: "approval-request" }>;
+export type UserRequestEvent = Extract<BackendEvent, { type: "user-request" }>;
+export type RequestEvent = ApprovalRequestEvent | UserRequestEvent;
+
+/** A dialog the queue can present; approvals also expose the interrupt scrim. */
+type DialogComponent = Component & { setInterrupting?(value: boolean): void };
 
 export interface ApprovalQueueOptions {
   readonly host: ApprovalModalHost;
@@ -40,11 +56,13 @@ export interface ApprovalQueueOptions {
   readonly getFileChanges: (itemId: string) => readonly FileChangeInput[];
   /** Clears entry timers on settle; defaults to the system clock. */
   readonly clock?: Clock;
+  /** Opens the browser for `mode: "url"` elicitations; defaults to a no-op. */
+  readonly openUrl?: (url: string) => void;
 }
 
 interface ActiveDialog {
   readonly entry: PendingRequestEntry;
-  readonly dialog: ApprovalDialogBase;
+  readonly dialog: DialogComponent;
   readonly handle: OverlayHandle;
 }
 
@@ -72,16 +90,16 @@ export class ApprovalQueue {
   }
 
   /** The dialog currently on screen (whose focused component receives input). */
-  get activeDialog(): ApprovalDialogBase | undefined {
+  get activeDialog(): DialogComponent | undefined {
     return this.active?.dialog;
   }
 
-  enqueue(request: ApprovalRequestEvent): void {
+  enqueue(request: RequestEvent): void {
     if (!this.options.isCurrentThread(request.threadId)) {
       // Single-session first version: never modal a foreign thread, and never leave its
       // callback hanging.
       this.options.backend.log(
-        `# approval request for thread ${request.threadId} ignored (current thread is another); replied with a safe decline`,
+        `# server request for thread ${request.threadId} ignored (current thread is another); replied with a safe decline`,
       );
       this.options.backend.answerServerRequest(request.requestId, declineResultFor(request.kind));
       return;
@@ -156,8 +174,77 @@ export class ApprovalQueue {
    */
   noteInterruptSent(): void {
     this.interrupting = true;
-    this.active?.dialog.setInterrupting(true);
+    this.active?.dialog.setInterrupting?.(true);
     this.options.requestRender();
+  }
+
+  /** Number of waiting requests while a dialog is deferred (0 when none is suspended). */
+  get deferredCount(): number {
+    return this.store.firstSuspended() === undefined ? 0 : this.store.size;
+  }
+
+  /**
+   * `codex.defer-request` (`Ctrl+T`): with a dialog showing, suspend it without answering;
+   * with none showing but a suspended request present, restore the first suspended one.
+   */
+  toggleDefer(): "suspended" | "resumed" | "none" {
+    const activeEntry = this.active?.entry;
+    if (this.active !== undefined && activeEntry !== undefined && activeEntry.suspended !== true) {
+      this.suspendActive();
+      return "suspended";
+    }
+    if (this.restoreDeferred()) return "resumed";
+    return "none";
+  }
+
+  /** Restores the first suspended request (banner click and the `Ctrl+T` resume half). */
+  restoreDeferred(): boolean {
+    const entry = this.store.firstSuspended();
+    if (entry === undefined) return false;
+    this.store.resume(entry.requestId);
+
+    if (this.active?.entry === entry) {
+      // The dialog instance was hidden, not destroyed: its drafts, selection and cursor are
+      // exactly where the user left them, and only the countdown needs restarting.
+      this.active.handle.setHidden(false);
+      this.options.host.setFocus(this.active.dialog);
+      this.resumeCountdown(entry, this.active.dialog);
+    } else {
+      this.presentNext();
+      if (this.active === undefined) this.options.host.setFocus(this.options.editor);
+    }
+    this.options.requestRender();
+    return true;
+  }
+
+  private suspendActive(): void {
+    const active = this.active;
+    if (active === undefined) return;
+    this.store.suspend(active.entry.requestId);
+    this.pauseCountdown(active.entry);
+    active.handle.setHidden(true);
+    this.options.host.setFocus(this.options.editor);
+    this.options.requestRender();
+  }
+
+  private pauseCountdown(entry: PendingRequestEntry): void {
+    if (entry.deadlineMs !== undefined) {
+      entry.remainingTimeoutMs = Math.max(0, entry.deadlineMs - this.clock.now());
+      entry.deadlineMs = undefined;
+    }
+    for (const timer of entry.timers ?? []) {
+      this.clock.clearTimeout(timer);
+      this.clock.clearInterval(timer);
+    }
+    entry.timers = [];
+  }
+
+  private resumeCountdown(entry: PendingRequestEntry, dialog: DialogComponent): void {
+    if (!(dialog instanceof QuestionWizardDialog)) return;
+    if (entry.remainingTimeoutMs === undefined) return;
+    const remaining = entry.remainingTimeoutMs;
+    entry.remainingTimeoutMs = undefined;
+    this.startCountdown(entry, dialog, remaining);
   }
 
   private answer(entry: PendingRequestEntry, result: unknown): void {
@@ -171,10 +258,18 @@ export class ApprovalQueue {
 
   private presentNext(): void {
     if (this.active !== undefined) return;
+    // A deferred dialog owns the deferred view: new arrivals queue behind it and the user
+    // explicitly restores with `codex.defer-request` (`interaction-approvals-steer.md` §3).
+    if (this.store.firstSuspended() !== undefined) return;
     const entry = this.store.first();
     if (entry === undefined) return;
 
     const dialog = this.createDialog(entry);
+    if (dialog === undefined) {
+      // Unparseable request: decline through the same idempotent settle path, never hang.
+      this.answer(entry, declineResultFor(entry.kind));
+      return;
+    }
     const maxHeight = Math.max(6, Math.floor(this.options.rows() * 0.75));
     const width = Math.min(84, Math.floor(this.options.columns() * 0.92));
     const handle = this.options.host.showOverlay(dialog, {
@@ -186,10 +281,35 @@ export class ApprovalQueue {
     // The map entry owns the presentation handle (and the timers a future wizard slice adds).
     entry.presentation = handle;
     this.active = { entry, dialog, handle };
-    if (this.interrupting) dialog.setInterrupting(true);
+    if (this.interrupting) dialog.setInterrupting?.(true);
+    this.startAutoResolution(entry, dialog);
   }
 
-  private createDialog(entry: PendingRequestEntry): ApprovalDialogBase {
+  /**
+   * `item/tool/requestUserInput` carries `autoResolutionMs` but the server runs no timer
+   * (`interaction-approvals-steer.md` §2.1): the client owns the deadline, shows the remaining
+   * seconds and skips with the empty answers map when it expires.
+   */
+  private startAutoResolution(entry: PendingRequestEntry, dialog: DialogComponent): void {
+    if (entry.kind !== "question" || !(dialog instanceof QuestionWizardDialog)) return;
+    const totalMs = parseUserInputRequest(entry.params)?.autoResolutionMs ?? null;
+    if (totalMs === null) return;
+    this.startCountdown(entry, dialog, totalMs);
+  }
+
+  private startCountdown(entry: PendingRequestEntry, dialog: QuestionWizardDialog, totalMs: number): void {
+    const deadline = this.clock.now() + Math.max(0, totalMs);
+    entry.deadlineMs = deadline;
+    const update = (): void => {
+      const remaining = deadline - this.clock.now();
+      dialog.setRemainingSeconds(remaining / 1000);
+      if (remaining <= 0) this.answer(entry, emptyUserInputResult());
+    };
+    dialog.setRemainingSeconds(Math.max(0, totalMs) / 1000);
+    entry.timers = [this.clock.setInterval(update, 1_000), this.clock.setTimeout(update, Math.max(0, totalMs))];
+  }
+
+  private createDialog(entry: PendingRequestEntry): DialogComponent | undefined {
     const shared = {
       theme: this.options.theme(),
       maxHeight: Math.max(6, Math.floor(this.options.rows() * 0.75)),
@@ -208,6 +328,32 @@ export class ApprovalQueue {
         });
       case "permissions":
         return new PermissionsApprovalDialog({ ...shared, params: entry.params });
+      case "question": {
+        const request = parseUserInputRequest(entry.params);
+        if (request === undefined) return undefined;
+        return new QuestionWizardDialog({
+          ...shared,
+          request,
+          onAnswer: (result) => this.answer(entry, result),
+        });
+      }
+      case "elicitation": {
+        const request = parseElicitationRequest(entry.params);
+        if (request === undefined || request.kind === "unsupported") return undefined;
+        if (request.kind === "form") {
+          return new ElicitationFormDialog({
+            ...shared,
+            request,
+            onResult: (result) => this.answer(entry, result),
+          });
+        }
+        return new ElicitationUrlDialog({
+          ...shared,
+          request,
+          ...(this.options.openUrl === undefined ? {} : { openUrl: this.options.openUrl }),
+          onResult: (result) => this.answer(entry, result),
+        });
+      }
     }
   }
 }
