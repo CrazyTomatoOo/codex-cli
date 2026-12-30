@@ -20,6 +20,14 @@ export interface ThreadStartInfo {
   readonly modelProvider?: string | null;
 }
 
+/** Inline MCP image payload, preserved verbatim for the media slice (ticket #22). */
+export interface McpImagePayload {
+  readonly data: string;
+  readonly mimeType: string;
+}
+
+export type CommandExecutionStatus = "inProgress" | "completed" | "failed" | "declined";
+
 /** Protocol-shaped user input. Kept here so the UI seam speaks the wire vocabulary. */
 export type UserInput =
   | { readonly type: "text"; readonly text: string; readonly text_elements: readonly unknown[] }
@@ -49,11 +57,55 @@ export type StreamItem =
     }
   | { readonly kind: "agent-message"; readonly id: string; readonly text: string }
   | {
+      readonly kind: "reasoning";
+      readonly id: string;
+      readonly summary: readonly string[];
+      readonly content: readonly string[];
+      readonly raw: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly kind: "command";
+      readonly id: string;
+      readonly command: string;
+      readonly cwd: string | null;
+      readonly status: CommandExecutionStatus;
+      readonly aggregatedOutput: string;
+      readonly exitCode: number | null;
+      readonly durationMs: number | null;
+      readonly raw: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly kind: "mcp";
+      readonly id: string;
+      readonly server: string;
+      readonly tool: string;
+      readonly status: "inProgress" | "completed" | "failed";
+      readonly arguments: unknown;
+      readonly resultText: string;
+      readonly images: readonly McpImagePayload[];
+      readonly errorMessage: string | null;
+      readonly durationMs: number | null;
+      readonly raw: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly kind: "web-search";
+      readonly id: string;
+      readonly query: string;
+      readonly results: readonly unknown[] | null;
+      readonly raw: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly kind: "plan-text";
+      readonly id: string;
+      readonly text: string;
+      readonly raw: Readonly<Record<string, unknown>>;
+    }
+  | {
       readonly kind: "other";
       readonly id: string;
       readonly itemType: string;
       /** Raw protocol item, forwarded so the session store keeps full fidelity. */
-      readonly raw?: unknown;
+      readonly raw?: Readonly<Record<string, unknown>>;
     };
 
 export type TurnTerminalStatus = "completed" | "interrupted" | "failed";
@@ -127,6 +179,12 @@ export type BackendEvent =
       readonly turnId: string;
       readonly explanation: string | null;
       readonly plan: readonly unknown[];
+    }
+  | {
+      readonly type: "token-usage";
+      readonly threadId: string;
+      readonly usedTokens: number;
+      readonly totalTokens: number;
     }
   | {
       readonly type: "backend-exited";

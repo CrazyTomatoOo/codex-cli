@@ -376,6 +376,16 @@ export class CodexBackend implements BackendClient {
         this.emit({ type: "error", message, willRetry: params.willRetry === true });
         return;
       }
+      case "thread/tokenUsage/updated": {
+        const usage = childRecord(params, "tokenUsage");
+        const totals = childRecord(usage, "total") ?? childRecord(usage, "last");
+        const usedTokens = asNumber(totals?.totalTokens);
+        const totalTokens = asNumber(usage?.modelContextWindow);
+        if (usedTokens !== undefined && totalTokens !== undefined && totalTokens > 0) {
+          this.emit({ type: "token-usage", threadId, usedTokens, totalTokens });
+        }
+        return;
+      }
       case "thread/compacted": {
         const turnId = asString(params.turnId);
         if (turnId !== undefined) this.emit({ type: "thread-compacted", threadId, turnId });
@@ -404,6 +414,7 @@ export function mapItem(rawItem: unknown): StreamItem | undefined {
   const item = asRecord(rawItem);
   const id = asString(item?.id);
   if (item === undefined || id === undefined) return undefined;
+  const raw: Readonly<Record<string, unknown>> = item;
 
   switch (item.type) {
     case "userMessage": {
@@ -414,9 +425,95 @@ export function mapItem(rawItem: unknown): StreamItem | undefined {
     }
     case "agentMessage":
       return { kind: "agent-message", id, text: asString(item.text) ?? "" };
+    case "reasoning":
+      return {
+        kind: "reasoning",
+        id,
+        summary: stringArray(item.summary),
+        content: stringArray(item.content),
+        raw,
+      };
+    case "commandExecution":
+      return {
+        kind: "command",
+        id,
+        command: asString(item.command) ?? "",
+        cwd: asString(item.cwd) ?? null,
+        status: asCommandStatus(item.status),
+        aggregatedOutput: asString(item.aggregatedOutput) ?? "",
+        exitCode: asNumber(item.exitCode) ?? null,
+        durationMs: asNumber(item.durationMs) ?? null,
+        raw,
+      };
+    case "mcpToolCall": {
+      const result = extractMcpResult(item.result);
+      return {
+        kind: "mcp",
+        id,
+        server: asString(item.server) ?? "",
+        tool: asString(item.tool) ?? "",
+        status: asMcpStatus(item.status),
+        arguments: item.arguments,
+        resultText: result.text,
+        images: result.images,
+        errorMessage: asString(childRecord(item, "error")?.message) ?? null,
+        durationMs: asNumber(item.durationMs) ?? null,
+        raw,
+      };
+    }
+    case "webSearch":
+      return {
+        kind: "web-search",
+        id,
+        query: asString(item.query) ?? "",
+        results: asArray(item.results) ?? null,
+        raw,
+      };
+    case "plan":
+      return { kind: "plan-text", id, text: asString(item.text) ?? "", raw };
     default:
-      return { kind: "other", id, itemType: asString(item.type) ?? "unknown", raw: item };
+      return { kind: "other", id, itemType: asString(item.type) ?? "unknown", raw };
   }
+}
+
+function stringArray(value: unknown): readonly string[] {
+  return (asArray(value) ?? []).flatMap((entry) => {
+    const text = asString(entry);
+    return text === undefined ? [] : [text];
+  });
+}
+
+function asCommandStatus(value: unknown): "inProgress" | "completed" | "failed" | "declined" {
+  const status = asString(value);
+  return status === "completed" || status === "failed" || status === "declined" ? status : "inProgress";
+}
+
+function asMcpStatus(value: unknown): "inProgress" | "completed" | "failed" {
+  const status = asString(value);
+  return status === "completed" || status === "failed" ? status : "inProgress";
+}
+
+/** `McpToolCallResult.content` → text preview + inline image payloads preserved for #22. */
+function extractMcpResult(value: unknown): {
+  readonly text: string;
+  readonly images: readonly { readonly data: string; readonly mimeType: string }[];
+} {
+  const content = asArray(asRecord(value)?.content) ?? [];
+  const texts: string[] = [];
+  const images: { data: string; mimeType: string }[] = [];
+
+  for (const entry of content) {
+    const record = asRecord(entry);
+    const type = asString(record?.type);
+    if (type === "text") {
+      const text = asString(record?.text);
+      if (text !== undefined) texts.push(text);
+    } else if (type === "image") {
+      const data = asString(record?.data);
+      if (data !== undefined) images.push({ data, mimeType: asString(record?.mimeType) ?? "image/png" });
+    }
+  }
+  return { text: texts.join("\n"), images };
 }
 
 /** Parses a `thread/start` response leniently, backfilling the effective configuration. */

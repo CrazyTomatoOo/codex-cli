@@ -15,18 +15,20 @@ export class UserMessageCard implements Component {
   private readonly roleLabel: string;
   private readonly palette: Palette;
   private readonly steer: boolean;
+  private readonly badge: string | null;
   private sending: boolean;
   private cache: { width: number; lines: readonly string[] } | undefined;
 
   constructor(
     text: string,
-    options: { roleLabel?: string; palette?: Palette; steer?: boolean; sending?: boolean } = {},
+    options: { roleLabel?: string; palette?: Palette; steer?: boolean; sending?: boolean; badge?: string | null } = {},
   ) {
     this.text = text;
     this.roleLabel = options.roleLabel ?? "You";
     this.palette = options.palette ?? defaultPalette;
     this.steer = options.steer ?? false;
     this.sending = options.sending ?? false;
+    this.badge = options.badge ?? null;
   }
 
   get body(): string {
@@ -64,7 +66,8 @@ export class UserMessageCard implements Component {
     const pad = (line: string): string => truncateToWidth(line, width, "", true);
 
     let header = `${OSC133_PROMPT_START}${bar}${bold(this.roleLabel)}`;
-    if (this.steer) header += `  ${this.palette.accent("插话")}`;
+    const badge = this.badge ?? (this.steer ? "插话" : null);
+    if (badge !== null && badge !== "") header += `  ${this.palette.accent(badge)}`;
     if (this.sending) header += `  ${dim("发送中")}`;
     const lines: string[] = [pad(header)];
     for (const sourceLine of this.text.split("\n")) {

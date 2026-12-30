@@ -1,7 +1,6 @@
 import {
   Markdown,
   truncateToWidth,
-  wrapTextWithAnsi,
   type Component,
   type TuiMouseEvent,
   type TuiMouseEventResult,
@@ -15,9 +14,18 @@ import {
   type SessionItem,
   type SessionTurn,
 } from "../backend/session-store.js";
-import { createMarkdownTheme } from "../render/markdown-theme.js";
-import { type Palette, defaultPalette, dim } from "../render/styles.js";
+import { BUILTIN_PALETTES, createMarkdownThemeFrom, createTheme, type Theme } from "../render/palette.js";
+import { createHighlightCode } from "../render/highlight.js";
+import { dim } from "../render/styles.js";
+import { createCardContext, type CardContext } from "./cards/base-card.js";
+import { CommandCard, type CommandStatus } from "./cards/command.js";
+import { ErrorCard } from "./cards/error.js";
+import { McpCard } from "./cards/mcp.js";
+import { NoticeCard } from "./cards/notice-line.js";
+import { PlanCard, PlanTextCard } from "./cards/plan.js";
+import { ReasoningCard } from "./cards/reasoning.js";
 import { UserMessageCard } from "./cards/user-message.js";
+import { WebSearchCard } from "./cards/web-search.js";
 
 /**
  * Mounted view of restored history.
@@ -40,7 +48,10 @@ export interface ScrollPort {
 export interface HistoryTimelineOptions {
   store: SessionStore;
   pager: OlderPageSource;
-  palette?: Palette;
+  /** Shared card view state (density/style/theme/pins/full-view); app passes its own. */
+  cardContext?: CardContext;
+  /** Deprecated: pre-#18 palette option retained for callers; cards use `cardContext.theme`. */
+  palette?: unknown;
   /** The live primary scroll view, read lazily so the app can create it after the TUI. */
   scroll: () => ScrollPort;
   requestRender: () => void;
@@ -55,7 +66,7 @@ export const UPWARD_PREFETCH_THRESHOLD = 24;
 export class HistoryTimeline implements Component {
   private readonly store: SessionStore;
   private readonly pager: OlderPageSource;
-  private readonly palette: Palette;
+  private readonly cardContext: CardContext;
   private readonly scroll: () => ScrollPort;
   private readonly requestRender: () => void;
   private readonly toast: (message: string) => void;
@@ -74,6 +85,7 @@ export class HistoryTimeline implements Component {
         loading: boolean;
         failed: boolean;
         cursor: string | null;
+        notices: number;
         lines: readonly string[];
       }
     | undefined;
@@ -81,12 +93,22 @@ export class HistoryTimeline implements Component {
   constructor(options: HistoryTimelineOptions) {
     this.store = options.store;
     this.pager = options.pager;
-    this.palette = options.palette ?? defaultPalette;
+    this.cardContext =
+      options.cardContext ??
+      createCardContext({
+        theme: createTheme(BUILTIN_PALETTES.tokyo, "tokyo"),
+        requestRender: options.requestRender,
+      });
     this.scroll = options.scroll;
     this.requestRender = options.requestRender;
     this.toast = options.toast ?? (() => {});
     this.fallbackWidth = options.fallbackWidth ?? 80;
     this.rebuildViews();
+  }
+
+  /** Releases temp files held by command cards (safe to call more than once). */
+  dispose(): void {
+    for (const view of this.turnViews) view.dispose();
   }
 
   /** Theme change: drop the composed lines and every turn view's width cache. */
@@ -113,19 +135,22 @@ export class HistoryTimeline implements Component {
       this.cache.revision === this.contentRevision &&
       this.cache.loading === this.loading &&
       this.cache.failed === this.failed &&
-      this.cache.cursor === this.store.nextCursor
+      this.cache.cursor === this.store.nextCursor &&
+      this.cache.notices === this.store.notices.length
     ) {
       return this.cache.lines;
     }
 
     const lines: string[] = [...this.topArea(effectiveWidth)];
     for (const view of this.turnViews) lines.push(...view.render(effectiveWidth));
+    lines.push(...this.noticeLines(effectiveWidth));
     this.cache = {
       width: effectiveWidth,
       revision: this.contentRevision,
       loading: this.loading,
       failed: this.failed,
       cursor: this.store.nextCursor,
+      notices: this.store.notices.length,
       lines,
     };
     return lines;
@@ -190,8 +215,27 @@ export class HistoryTimeline implements Component {
   }
 
   private rebuildViews(): void {
-    this.turnViews = this.store.turns.map((turn) => new HistoryTurnView(turn, this.palette));
+    this.turnViews = this.store.turns.map((turn) => new HistoryTurnView(turn, this.cardContext));
     this.contentRevision += 1;
+  }
+
+  /** Session-store notices are the single source for restored-session warnings/errors. */
+  private noticeLines(width: number): readonly string[] {
+    const lines: string[] = [];
+    for (const notice of this.store.notices) {
+      const text =
+        notice.kind === "warning"
+          ? `⚠ ${notice.text}`
+          : notice.kind === "error"
+            ? `✗ ${notice.text}`
+            : notice.kind === "compaction"
+              ? `── ${notice.text} ──`
+              : notice.text;
+      const style =
+        notice.kind === "warning" ? this.cardContext.theme.amber : notice.kind === "error" ? this.cardContext.theme.red : dim;
+      lines.push(...new NoticeCard(text, { style, palette: this.cardContext.theme }).render(width));
+    }
+    return lines;
   }
 
   private contentLineCount(width: number): number {
@@ -209,24 +253,55 @@ export class HistoryTimeline implements Component {
 
   private entryLine(width: number): string {
     if (this.store.nextCursor === null) return pad(dim("已到会话开头"), width);
-    if (this.failed) return pad(this.palette.warn("[重试加载]"), width);
-    return pad(this.palette.accent("[加载更早 5 轮]"), width);
+    if (this.failed) return pad(this.cardContext.theme.amber("[重试加载]"), width);
+    return pad(this.cardContext.theme.accent("[加载更早 5 轮]"), width);
   }
 }
 
-/** One restored Turn; immutable snapshot, cached by width. */
+/** One restored Turn; its cards are built once from the snapshot and cached by width. */
 class HistoryTurnView implements Component {
-  private readonly turn: SessionTurn;
-  private readonly palette: Palette;
+  private readonly views: readonly Component[];
   private cache: { width: number; lines: readonly string[] } | undefined;
 
-  constructor(turn: SessionTurn, palette: Palette) {
-    this.turn = turn;
-    this.palette = palette;
+  constructor(turn: SessionTurn, context: CardContext) {
+    const views: Component[] = [];
+    for (const item of turn.items) views.push(...createHistoryItemViews(turn, item, context));
+
+    if (turn.plan !== null && turn.plan.length > 0) {
+      const planCard = new PlanCard({ id: `plan-${turn.id}`, context });
+      planCard.setPlan({
+        steps: turn.plan.map((step) => ({ step: step.step, status: step.status })),
+        explanation: null,
+      });
+      views.push(planCard);
+    }
+
+    if (turn.status === "failed") {
+      views.push(
+        new ErrorCard({
+          id: `turn-error-${turn.id}`,
+          context,
+          message: turn.error?.message ?? "未知错误",
+          details: JSON.stringify(turn.error?.codexErrorInfo ?? null, null, 2) ?? "",
+        }),
+      );
+    } else if (turn.status === "interrupted") {
+      views.push(new StaticLines([dim("— Turn 已中断 —")]));
+    }
+    views.push(new StaticLines([""]));
+    this.views = views;
   }
 
   invalidate(): void {
     this.cache = undefined;
+    for (const view of this.views) view.invalidate();
+  }
+
+  dispose(): void {
+    for (const view of this.views) {
+      const disposable = view as Component & { dispose?: () => void | Promise<void> };
+      if (typeof disposable.dispose === "function") void disposable.dispose();
+    }
   }
 
   render(width: number): readonly string[] {
@@ -234,86 +309,145 @@ class HistoryTurnView implements Component {
     if (this.cache?.width === effectiveWidth) return this.cache.lines;
 
     const lines: string[] = [];
-    for (const item of this.turn.items) lines.push(...renderItem(this.turn, item, this.palette, effectiveWidth));
-
-    if (this.turn.status === "failed") {
-      lines.push(
-        pad(this.palette.error(`✗ Turn 失败 · ${this.turn.error?.message ?? "未知错误"}`), effectiveWidth),
-      );
-    } else if (this.turn.status === "interrupted") {
-      lines.push(pad(dim("— Turn 已中断 —"), effectiveWidth));
-    }
-    lines.push(pad("", effectiveWidth));
+    for (const view of this.views) lines.push(...view.render(effectiveWidth));
 
     this.cache = { width: effectiveWidth, lines };
     return lines;
   }
 }
 
-function renderItem(turn: SessionTurn, item: SessionItem, palette: Palette, width: number): readonly string[] {
+/** Pads pre-rendered (or empty) rows to the card width; used for turn separators. */
+class StaticLines implements Component {
+  constructor(private readonly source: readonly string[]) {}
+
+  invalidate(): void {}
+
+  render(width: number): readonly string[] {
+    const effectiveWidth = Math.max(1, Math.floor(width));
+    return this.source.map((line) => pad(line, effectiveWidth));
+  }
+}
+
+/** A restored item renders through the same card classes the live timeline uses. */
+function createHistoryItemViews(turn: SessionTurn, item: SessionItem, context: CardContext): readonly Component[] {
   switch (item.kind) {
     case "userMessage":
-      return new UserMessageCard(item.text, { palette }).render(width);
+      return [new UserMessageCard(item.text, { palette: context.theme })];
     case "agentMessage":
-      if (item.text === "") return [];
-      return new Markdown(item.text, 2, 0, createMarkdownTheme(palette)).render(width);
-    case "reasoning":
-      return renderReasoning(item, palette, width);
-    case "commandExecution":
-      return renderCommand(turn, item, palette, width);
-    case "fileChange":
-      return renderFileChange(turn, item, palette, width);
-    case "mcpToolCall":
-      return renderMcp(item, palette, width);
+      return item.text === ""
+        ? []
+        : [
+            new Markdown(
+              item.text,
+              2,
+              0,
+              createMarkdownThemeFrom(context.theme, { highlightCode: createHighlightCode(context.theme) }),
+            ),
+          ];
+    case "reasoning": {
+      const card = new ReasoningCard({ id: item.id, context });
+      card.setSummary(item.summary);
+      card.setRaw(item.content);
+      return [card];
+    }
+    case "commandExecution": {
+      const card = new CommandCard({
+        id: item.id,
+        context,
+        command: item.command,
+        status: settledCommandStatus(turn, item),
+        exitCode: item.exitCode,
+        durationMs: item.durationMs,
+      });
+      if (item.aggregatedOutput !== "") card.update({ aggregatedOutput: item.aggregatedOutput });
+      return [card];
+    }
+    case "mcpToolCall": {
+      const result = historyMcpResult(item.result);
+      const card = new McpCard({
+        id: item.id,
+        context,
+        server: item.server,
+        tool: item.tool,
+        arguments: item.arguments,
+        status: item.status,
+        durationMs: item.durationMs,
+        resultText: result.text,
+        images: result.images,
+        errorMessage: item.error?.message ?? null,
+      });
+      return [card];
+    }
     case "webSearch":
-      return renderWebSearch(item, palette, width);
+      return [new WebSearchCard({ id: item.id, context, query: item.query, results: item.results })];
     case "plan":
-      return renderPlan(item, palette, width);
+      return [new PlanTextCard({ id: item.id, context, text: item.text })];
+    case "fileChange":
+      return [new FileChangeView(turn, item, context.theme)];
     case "contextCompaction":
-      return [pad(dim("── 上下文已压缩（compacted）──"), width)];
+      return [new StaticLines([dim("── 上下文已压缩（compacted）──")])];
     case "other":
       return [];
   }
 }
 
-function renderReasoning(item: Extract<SessionItem, { kind: "reasoning" }>, palette: Palette, width: number): readonly string[] {
-  const summaries = item.summary.filter((entry) => entry.trim() !== "");
-  const lines: string[] = [pad(palette.muted(`思考过程 · ${summaries.length} 段`), width)];
-  for (const summary of summaries) {
-    const bodyWidth = Math.max(1, width - 2);
-    for (const wrapped of wrapTextWithAnsi(summary, bodyWidth)) {
-      lines.push(pad(`${palette.accentSoft("│")} ${dim(wrapped)}`, width));
-    }
+/** Diff rendering itself belongs to ticket #19; the settled stats view stays here. */
+class FileChangeView implements Component {
+  constructor(
+    private readonly turn: SessionTurn,
+    private readonly item: Extract<SessionItem, { kind: "fileChange" }>,
+    private readonly theme: Theme,
+  ) {}
+
+  invalidate(): void {}
+
+  render(width: number): readonly string[] {
+    return renderFileChange(this.turn, this.item, this.theme, Math.max(1, Math.floor(width)));
   }
-  return lines;
 }
 
-function renderCommand(
+function settledCommandStatus(
   turn: SessionTurn,
   item: Extract<SessionItem, { kind: "commandExecution" }>,
-  palette: Palette,
-  width: number,
-): readonly string[] {
-  const status = displayStatusLabel(turn, item, palette);
-  const firstLine = item.command.split("\n")[0] ?? "";
-  const lines: string[] = [pad(`${palette.accent("$")} ${firstLine}${status === "" ? "" : `  ${status}`}`, width)];
-
-  const output = item.aggregatedOutput.replace(/\n$/, "");
-  if (output !== "") {
-    const rows = output.split("\n");
-    const tail = rows.length > 15 ? rows.slice(-15) : rows;
-    if (rows.length > tail.length) {
-      lines.push(pad(dim(`  … 已省略上方 ${rows.length - tail.length} 行`), width));
-    }
-    for (const row of tail) lines.push(pad(dim(`  ${row}`), width));
+): CommandStatus {
+  const status = itemDisplayStatus(turn, item);
+  switch (status) {
+    case "completed":
+      return "completed";
+    case "failed":
+      return "failed";
+    case "declined":
+      return "declined";
+    default:
+      return "interrupted";
   }
-  return lines;
+}
+
+function historyMcpResult(value: unknown): {
+  readonly text: string;
+  readonly images: readonly { readonly data: string; readonly mimeType: string }[];
+} {
+  if (typeof value !== "object" || value === null) return { text: "", images: [] };
+  const content = Array.isArray((value as { content?: unknown }).content)
+    ? ((value as { content: unknown[] }).content as unknown[])
+    : [];
+  const texts: string[] = [];
+  const images: { data: string; mimeType: string }[] = [];
+  for (const entry of content) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const record = entry as Record<string, unknown>;
+    if (record.type === "text" && typeof record.text === "string") texts.push(record.text);
+    else if (record.type === "image" && typeof record.data === "string") {
+      images.push({ data: record.data, mimeType: typeof record.mimeType === "string" ? record.mimeType : "image/png" });
+    }
+  }
+  return { text: texts.join("\n"), images };
 }
 
 function renderFileChange(
   turn: SessionTurn,
   item: Extract<SessionItem, { kind: "fileChange" }>,
-  palette: Palette,
+  palette: Theme,
   width: number,
 ): readonly string[] {
   let added = 0;
@@ -334,41 +468,7 @@ function renderFileChange(
   return lines;
 }
 
-function renderMcp(
-  item: Extract<SessionItem, { kind: "mcpToolCall" }>,
-  palette: Palette,
-  width: number,
-): readonly string[] {
-  const duration = item.durationMs === null ? "" : ` · ${formatDuration(item.durationMs)}`;
-  const header = `⚒ ${item.server}/${item.tool} · ${item.status}${duration}`;
-  const lines = [pad(palette.text(header), width)];
-  const args = safeJson(item.arguments);
-  if (args !== "") lines.push(pad(dim(`  参数 ${args}`), width));
-  if (item.error !== null) lines.push(pad(palette.error(`  ✗ ${item.error.message}`), width));
-  return lines;
-}
-
-function renderWebSearch(
-  item: Extract<SessionItem, { kind: "webSearch" }>,
-  palette: Palette,
-  width: number,
-): readonly string[] {
-  const count = item.results?.length ?? 0;
-  return [pad(`${palette.accent("⌕")} 搜索：${item.query} · ${count} 条结果`, width)];
-}
-
-function renderPlan(item: Extract<SessionItem, { kind: "plan" }>, palette: Palette, width: number): readonly string[] {
-  const lines: string[] = [pad(palette.muted("Plan"), width)];
-  const bodyWidth = Math.max(1, width - 2);
-  for (const source of item.text.split("\n")) {
-    for (const wrapped of source === "" ? [""] : wrapTextWithAnsi(source, bodyWidth)) {
-      lines.push(pad(`  ${wrapped}`, width));
-    }
-  }
-  return lines;
-}
-
-function displayStatusLabel(turn: SessionTurn, item: SessionItem, palette: Palette): string {
+function displayStatusLabel(turn: SessionTurn, item: SessionItem, palette: Theme): string {
   const status = itemDisplayStatus(turn, item);
   switch (status) {
     case "completed":
