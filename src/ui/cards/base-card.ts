@@ -52,6 +52,13 @@ export interface CardContext {
   openFullView(document: FullViewDocument): void;
   /** Live terminal height; image budgets use half of it. Default 24 for standalone cards. */
   viewportRows(): number;
+  /**
+   * The app's "capture anchor → mutate → restore anchor" transaction
+   * (`performance-and-windowing.md` §3.1). A card announces a height-changing local action
+   * here so the reader's rows do not move when the card sits above the viewport. Absent in
+   * standalone contexts (tests, bootstrap), where the action simply runs.
+   */
+  anchoredChange?<T>(mutate: () => T): T;
 }
 
 export interface CardContextOptions {
@@ -64,6 +71,7 @@ export interface CardContextOptions {
   readonly requestRender?: () => void;
   readonly openFullView?: (document: FullViewDocument) => void;
   readonly viewportRows?: () => number;
+  readonly anchoredChange?: <T>(mutate: () => T) => T;
 }
 
 /** Standalone context for tests and for cards rendered before the app wires itself in. */
@@ -78,6 +86,7 @@ export function createCardContext(options: CardContextOptions = {}): CardContext
     requestRender: options.requestRender ?? (() => {}),
     openFullView: options.openFullView ?? (() => {}),
     viewportRows: options.viewportRows ?? (() => 24),
+    ...(options.anchoredChange === undefined ? {} : { anchoredChange: options.anchoredChange }),
   };
 }
 
@@ -166,13 +175,24 @@ export abstract class BaseCard implements Component {
   }
 
   togglePin(): void {
-    this.context.pins.toggle(this.id, this.isExpanded());
-    this.requestRender();
+    // A pin change re-composes one card: if it sits above the viewport the app compensates
+    // `scrollTop` by the height delta so the reader's rows stay put.
+    this.runAnchored(() => {
+      this.context.pins.toggle(this.id, this.isExpanded());
+      this.contentChanged();
+    });
   }
 
   setPin(state: PinState): void {
-    this.context.pins.set(this.id, state);
-    this.requestRender();
+    this.runAnchored(() => {
+      this.context.pins.set(this.id, state);
+      this.contentChanged();
+    });
+  }
+
+  protected runAnchored<T>(mutate: () => T): T {
+    const anchored = this.context.anchoredChange;
+    return anchored === undefined ? mutate() : anchored(mutate);
   }
 
   setKind(kind: CardKind): void {

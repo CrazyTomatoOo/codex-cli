@@ -23,6 +23,8 @@ import { PlanCard, PlanTextCard } from "./cards/plan.js";
 import { ReasoningCard } from "./cards/reasoning.js";
 import { UserMessageCard } from "./cards/user-message.js";
 import { WebSearchCard } from "./cards/web-search.js";
+import { MOUNT_LIMITS, type MountedTurn } from "./mount-window.js";
+import { scrollTopAfterTopInsertion, type CardSpan } from "./scroll-anchor.js";
 
 /**
  * Mounted view of restored history.
@@ -40,6 +42,8 @@ import { WebSearchCard } from "./cards/web-search.js";
 export interface ScrollPort {
   readonly scrollTop: number;
   scrollTo(position: number, options?: { disableFollow?: boolean }): void;
+  /** Re-measure the document before a compensation that grew it (see `scroll-anchor.ts`). */
+  settleLayout?(): void;
 }
 
 export interface HistoryTimelineOptions {
@@ -59,9 +63,19 @@ export interface HistoryTimelineOptions {
   openImageViewer?: (source: ImageViewerSource) => void;
   openOriginalImage?: (path: string) => void;
   forceImageFallback?: boolean;
+  /**
+   * Whether the primary view is sticking to the end. While it is, pi-tui's native
+   * `follow: "end"` owns the position, so sliced mounts must not compensate `scrollTop`.
+   */
+  isFollowingEnd?: () => boolean;
+  /**
+   * Called after an upward page insert has settled: the app's safe moment for a mount-window
+   * collapse check (`performance-and-windowing.md` §2.2).
+   */
+  onPageInserted?: () => void;
 }
 
-interface HistoryImageActions {
+export interface HistoryImageActions {
   readonly openImageViewer?: (source: ImageViewerSource) => void;
   readonly openOriginalImage?: (path: string) => void;
   readonly forceImageFallback: boolean;
@@ -79,8 +93,19 @@ export class HistoryTimeline implements Component {
   private readonly toast: (message: string) => void;
   private readonly fallbackWidth: number;
   private readonly imageActions: HistoryImageActions;
+  private readonly followingEnd: () => boolean;
+  private readonly onPageInserted: () => void;
 
   private turnViews: HistoryTurnView[] = [];
+  /** Mounted turn ids, parallel to `turnViews` (oldest first). */
+  private turnViewIds: string[] = [];
+  /** Older turns waiting for the next cold-mount slice (oldest first). */
+  private pendingTurns: SessionTurn[] = [];
+  /** Turn ids detached by the mount window, oldest first. */
+  private readonly evictedOrder: string[] = [];
+  private readonly evictedSet = new Set<string>();
+  private mountTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly mountWaiters: (() => void)[] = [];
   private loading = false;
   private failed = false;
   private contentRevision = 0;
@@ -111,6 +136,8 @@ export class HistoryTimeline implements Component {
     this.requestRender = options.requestRender;
     this.toast = options.toast ?? (() => {});
     this.fallbackWidth = options.fallbackWidth ?? 80;
+    this.followingEnd = options.isFollowingEnd ?? (() => false);
+    this.onPageInserted = options.onPageInserted ?? (() => {});
     this.imageActions = {
       ...(options.openImageViewer === undefined ? {} : { openImageViewer: options.openImageViewer }),
       ...(options.openOriginalImage === undefined ? {} : { openOriginalImage: options.openOriginalImage }),
@@ -121,6 +148,7 @@ export class HistoryTimeline implements Component {
 
   /** Releases temp files held by command cards (safe to call more than once). */
   dispose(): void {
+    this.cancelMount();
     for (const view of this.turnViews) view.dispose();
   }
 
@@ -224,12 +252,17 @@ export class HistoryTimeline implements Component {
     const promise = (async () => {
       const outcome = await this.pager.loadOlderPage(pageLimit === undefined ? undefined : { limit: pageLimit });
       if (outcome.kind === "page") {
-        this.rebuildViews();
+        // A page insert is a bounded, user-initiated mount (5-10 turns): rebuild in full
+        // document order so the newly loaded page is visible immediately.
+        this.rebuildViews({ slice: false });
         const addedLines = this.contentLineCount(width) - linesBefore;
         // disableFollow makes the compensation authoritative: the view must not snap back
         // to the end just because it happens to sit at maxScrollTop.
+        scroll.settleLayout?.();
         scroll.scrollTo(Math.max(0, topBefore + addedLines), { disableFollow: true });
         this.failed = false;
+        // Safe moment for the app's mount-window collapse check (spec §2.2).
+        this.onPageInserted();
       } else if (outcome.kind === "legacy-unsupported" || outcome.kind === "error") {
         this.failed = true;
         this.toast(outcome.message);
@@ -246,9 +279,224 @@ export class HistoryTimeline implements Component {
     }
   }
 
-  private rebuildViews(): void {
-    this.turnViews = this.store.turns.map((turn) => new HistoryTurnView(turn, this.cardContext, this.imageActions));
+  private rebuildViews(options: { slice: boolean } = { slice: true }): void {
+    this.cancelMount();
+    const turns = this.store.turns.filter((turn) => !this.evictedSet.has(turn.id));
+    if (!options.slice) {
+      this.pendingTurns = [];
+      this.mountTurns(turns);
+      return;
+    }
+
+    // Cold restore: mount the newest turns (the visible end, where the session lands) in the
+    // first macrotask, then complete the older ones in 150-card slices so no single
+    // synchronous frame instantiates + highlights more than 300 cards.
+    const { initial, pending } = planInitialMount(turns);
+    this.pendingTurns = pending;
+    this.mountTurns(initial);
+    if (this.pendingTurns.length > 0) this.scheduleMountSlice();
+  }
+
+  private mountTurns(turns: readonly SessionTurn[]): void {
+    this.turnViews = turns.map((turn) => new HistoryTurnView(turn, this.cardContext, this.imageActions));
+    this.turnViewIds = turns.map((turn) => turn.id);
     this.contentRevision += 1;
+  }
+
+  private scheduleMountSlice(): void {
+    if (this.mountTimer !== undefined) return;
+    this.mountTimer = setTimeout(() => {
+      this.mountTimer = undefined;
+      this.mountNextSlice();
+    }, 0);
+  }
+
+  /** Mounts the next (older) slice above the current document top and keeps the reader put. */
+  private mountNextSlice(): void {
+    const width = this.lastWidth ?? this.fallbackWidth;
+    const slice: SessionTurn[] = [];
+    let cards = 0;
+    while (this.pendingTurns.length > 0) {
+      const next = this.pendingTurns.at(-1);
+      if (next === undefined) break;
+      const cost = estimateCardCount(next);
+      if (slice.length > 0 && cards + cost > MOUNT_LIMITS.sliceCards) break;
+      this.pendingTurns.pop();
+      slice.push(next);
+      cards += cost;
+    }
+    // `slice` is newest-first (popped from the end); keep document order oldest → newest.
+    slice.reverse();
+    if (slice.length === 0) {
+      this.finishMount();
+      return;
+    }
+
+    const topBefore = this.scroll().scrollTop;
+    const following = this.followingEnd();
+    const views = slice.map((turn) => new HistoryTurnView(turn, this.cardContext, this.imageActions));
+    const addedLines = views.reduce((total, view) => total + view.render(width).length, 0);
+    this.turnViews = [...views, ...this.turnViews];
+    this.turnViewIds = [...slice.map((turn) => turn.id), ...this.turnViewIds];
+    this.contentRevision += 1;
+    if (!following) {
+      const scroll = this.scroll();
+      scroll.settleLayout?.();
+      scroll.scrollTo(scrollTopAfterTopInsertion(topBefore, addedLines), { disableFollow: true });
+    }
+    this.requestRender();
+
+    if (this.pendingTurns.length > 0) this.scheduleMountSlice();
+    else this.finishMount();
+  }
+
+  private finishMount(): void {
+    for (const waiter of this.mountWaiters.splice(0)) waiter();
+  }
+
+  private cancelMount(): void {
+    if (this.mountTimer !== undefined) {
+      clearTimeout(this.mountTimer);
+      this.mountTimer = undefined;
+    }
+    this.pendingTurns = [];
+    this.finishMount();
+  }
+
+  // ── mount window ──────────────────────────────────────────────────────────
+
+  /** True while older turns are still arriving in slices. */
+  get isMounting(): boolean {
+    return this.mountTimer !== undefined || this.pendingTurns.length > 0;
+  }
+
+  /** Turns currently attached to the document (the mounted window). */
+  get mountedTurnCount(): number {
+    return this.turnViews.length;
+  }
+
+  /** Resolves once every pending cold-mount slice has been attached. */
+  settleMounts(): Promise<void> {
+    if (!this.isMounting) return Promise.resolve();
+    return new Promise((resolve) => {
+      this.mountWaiters.push(resolve);
+    });
+  }
+
+  /** Document rows the load-earlier entry occupies above the first Turn. */
+  topAreaHeight(width: number): number {
+    return this.topArea(Math.max(1, Math.floor(width))).length;
+  }
+
+  /**
+   * One snapshot per mounted Turn, for `planEviction`. `top` is measured in document rows,
+   * including the entry area, exactly like the live timeline's block offsets.
+   */
+  mountSnapshots(width: number): readonly MountedTurn[] {
+    const effectiveWidth = Math.max(1, Math.floor(width));
+    let row = this.topAreaHeight(effectiveWidth);
+    const snapshots: MountedTurn[] = [];
+    for (let index = 0; index < this.turnViews.length; index++) {
+      const view = this.turnViews[index];
+      if (view === undefined) continue;
+      const height = view.render(effectiveWidth).length;
+      snapshots.push({
+        turnId: this.turnViewIds[index] ?? "",
+        top: row,
+        height,
+        cards: view.cardCount,
+        complete: true,
+        itemIds: view.itemIds(),
+      });
+      row += height;
+    }
+    return snapshots;
+  }
+
+  /** Card spans of the mounted Turns, in document order (entry area included). */
+  cardSpans(width: number): readonly CardSpan[] {
+    const effectiveWidth = Math.max(1, Math.floor(width));
+    let row = this.topAreaHeight(effectiveWidth);
+    const spans: CardSpan[] = [];
+    for (const view of this.turnViews) {
+      for (const span of view.itemSpans(effectiveWidth)) {
+        spans.push({ id: span.id, top: row + span.top, height: span.height });
+      }
+      row += view.render(effectiveWidth).length;
+    }
+    return spans;
+  }
+
+  get evictedCount(): number {
+    return this.evictedOrder.length;
+  }
+
+  evictedTurnIds(): readonly string[] {
+    return [...this.evictedOrder];
+  }
+
+  /**
+   * Detaches the given Turns from the document and returns the exact number of removed rows.
+   * Data-layer objects stay in the `SessionStore`, so re-expansion is a local rebuild.
+   */
+  evictTurns(turnIds: readonly string[]): number {
+    if (turnIds.length === 0) return 0;
+    const width = this.lastWidth ?? this.fallbackWidth;
+    const targets = new Set(turnIds);
+    const remainingViews: HistoryTurnView[] = [];
+    const remainingIds: string[] = [];
+    let removed = 0;
+
+    for (let index = 0; index < this.turnViews.length; index++) {
+      const view = this.turnViews[index];
+      const id = this.turnViewIds[index];
+      if (view === undefined || id === undefined) continue;
+      if (targets.has(id)) {
+        removed += view.render(width).length;
+        this.evictedSet.add(id);
+        if (!this.evictedOrder.includes(id)) this.evictedOrder.push(id);
+        continue;
+      }
+      remainingViews.push(view);
+      remainingIds.push(id);
+    }
+
+    this.turnViews = remainingViews;
+    this.turnViewIds = remainingIds;
+    this.contentRevision += 1;
+    this.requestRender();
+    return removed;
+  }
+
+  /**
+   * Re-expands the `count` Turns adjacent to the evicted region (the most recently evicted,
+   * which sit directly above the mounted window). Data-layer rebuild, no network.
+   */
+  expandAdjacent(count: number): { readonly turnIds: readonly string[]; readonly addedLines: number } {
+    if (count <= 0 || this.evictedOrder.length === 0) return { turnIds: [], addedLines: 0 };
+    const width = this.lastWidth ?? this.fallbackWidth;
+    const take = this.evictedOrder.slice(Math.max(0, this.evictedOrder.length - Math.floor(count)));
+    const rebuilt: HistoryTurnView[] = [];
+    const rebuiltIds: string[] = [];
+    let addedLines = 0;
+
+    for (const turnId of take) {
+      const turn = this.store.getTurn(turnId);
+      this.evictedSet.delete(turnId);
+      const position = this.evictedOrder.indexOf(turnId);
+      if (position >= 0) this.evictedOrder.splice(position, 1);
+      if (turn === undefined) continue;
+      const view = new HistoryTurnView(turn, this.cardContext, this.imageActions);
+      rebuilt.push(view);
+      rebuiltIds.push(turnId);
+      addedLines += view.render(width).length;
+    }
+
+    this.turnViews = [...rebuilt, ...this.turnViews];
+    this.turnViewIds = [...rebuiltIds, ...this.turnViewIds];
+    this.contentRevision += 1;
+    this.requestRender();
+    return { turnIds: take, addedLines };
   }
 
   /** Session-store notices are the single source for restored-session warnings/errors. */
@@ -331,6 +579,39 @@ class HistoryTurnView implements Component {
     this.views = views;
   }
 
+  /**
+   * One span per item card, in document order. Used by the app's anchor transaction
+   * (density / `card_style` switch, card pin toggles) on restored history.
+   */
+  itemSpans(width: number): readonly CardSpan[] {
+    const rows = new Map<number, number>();
+    let row = 0;
+    for (let index = 0; index < this.views.length; index++) {
+      rows.set(index, row);
+      row += (this.views[index]?.render(width) ?? []).length;
+    }
+    const spans: CardSpan[] = [];
+    for (const entry of this.itemStarts) {
+      const view = this.views[entry.startView];
+      spans.push({
+        id: entry.itemId,
+        top: rows.get(entry.startView) ?? 0,
+        height: view === undefined ? 0 : view.render(width).length,
+      });
+    }
+    return spans;
+  }
+
+  /** Card components this Turn owns (turn separators and static notices excluded). */
+  get cardCount(): number {
+    return this.views.filter((view) => !(view instanceof StaticLines)).length;
+  }
+
+  /** Stable item ids owned by this Turn, in document order (pin/selection accounting). */
+  itemIds(): readonly string[] {
+    return this.itemStarts.map((entry) => entry.itemId);
+  }
+
   /** Row where the card for `itemId` starts, relative to this turn block. */
   offsetOfItem(itemId: string, width: number): number | undefined {
     const start = this.itemStarts.find((entry) => entry.itemId === itemId);
@@ -378,8 +659,12 @@ class StaticLines implements Component {
   }
 }
 
-/** A restored item renders through the same card classes the live timeline uses. */
-function createHistoryItemViews(
+/**
+ * The cards of one restored item, built with the same card classes the live timeline uses.
+ * Exported so live Turn blocks can be rebuilt from the data layer after mount-window
+ * eviction (`performance-and-windowing.md` §2.3) without a second card factory.
+ */
+export function createHistoryItemViews(
   turn: SessionTurn,
   item: SessionItem,
   context: CardContext,
@@ -479,6 +764,21 @@ function createHistoryItemViews(
   }
 }
 
+/**
+ * Item-level rebuild of one settled Turn. The live timeline uses it when the mount window
+ * re-expands Turns from the data layer, so a re-expanded Turn looks exactly like restored
+ * history instead of re-running the streaming path.
+ */
+export function createSettledTurnComponents(
+  turn: SessionTurn,
+  context: CardContext,
+  imageActions: HistoryImageActions,
+): readonly Component[] {
+  const views: Component[] = [];
+  for (const item of turn.items) views.push(...createHistoryItemViews(turn, item, context, imageActions));
+  return views;
+}
+
 function createHistoryImageCard(
   id: string,
   context: CardContext,
@@ -557,4 +857,36 @@ function safeJson(value: unknown): string {
 
 function pad(line: string, width: number): string {
   return truncateToWidth(line, width, "", true);
+}
+
+/**
+ * Cheap pre-build estimate of a Turn's card components. Card counts only decide where a
+ * cold-mount slice boundary falls; a Turn is never built to measure it.
+ */
+function estimateCardCount(turn: SessionTurn): number {
+  const extras = (turn.plan !== null && turn.plan.length > 0 ? 1 : 0) + (turn.status === "failed" ? 1 : 0);
+  return Math.max(1, turn.items.length + extras);
+}
+
+/**
+ * Splits a cold restore into the synchronous first batch (the newest Turns — the visible end)
+ * and the older Turns that follow in `setTimeout(…, 0)` slices. At least the newest Turn is
+ * always mounted synchronously, so a single huge Turn never leaves an empty document.
+ */
+export function planInitialMount(turns: readonly SessionTurn[]): {
+  readonly initial: SessionTurn[];
+  readonly pending: SessionTurn[];
+} {
+  if (turns.length === 0) return { initial: [], pending: [] };
+  let budget = MOUNT_LIMITS.syncMountCards;
+  let startIndex = turns.length;
+  while (startIndex > 0) {
+    const turn = turns[startIndex - 1];
+    if (turn === undefined) break;
+    const cost = estimateCardCount(turn);
+    if (startIndex < turns.length && budget - cost < 0) break;
+    budget -= cost;
+    startIndex -= 1;
+  }
+  return { initial: turns.slice(startIndex), pending: turns.slice(0, startIndex) };
 }

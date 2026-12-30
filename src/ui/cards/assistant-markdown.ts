@@ -35,6 +35,10 @@ export class AssistantMarkdownCard implements Component {
   private readonly body: MermaidMarkdownBody | undefined;
   private current = "";
   private interrupted = false;
+  /** Cached interrupted composition, keyed by the inner body's array reference and width. */
+  private interruptedCache:
+    | { readonly width: number; readonly base: readonly string[]; readonly lines: readonly string[] }
+    | undefined;
 
   constructor(options: AssistantMarkdownCardOptions) {
     this.markdown = options.markdown;
@@ -47,6 +51,7 @@ export class AssistantMarkdownCard implements Component {
 
   /** pi-tui's Component contract; a theme change is the only thing that should call this. */
   invalidate(): void {
+    this.interruptedCache = undefined;
     if (this.body !== undefined) this.body.invalidate();
     else this.markdown.invalidate();
   }
@@ -95,6 +100,10 @@ export class AssistantMarkdownCard implements Component {
   render(width: number): readonly string[] {
     const lines = this.body === undefined ? this.markdown.render(width) : this.body.render(width);
     if (!this.interrupted) return lines;
-    return [...lines, truncateToWidth(dim("（已中断）"), width, "", true)];
+    const cache = this.interruptedCache;
+    if (cache !== undefined && cache.width === width && cache.base === lines) return cache.lines;
+    const composed = [...lines, truncateToWidth(dim("（已中断）"), width, "", true)];
+    this.interruptedCache = { width, base: lines, lines: composed };
+    return composed;
   }
 }

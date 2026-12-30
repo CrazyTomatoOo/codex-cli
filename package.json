@@ -19,6 +19,8 @@
     "test": "node --import tsx --test test/*.test.ts",
     "test:pty": "npm run build && node --import tsx --test test/pty/pty-smoke.test.ts",
     "protocol:generate": "node scripts/generate-protocol.mjs",
+    "bench": "node --import tsx scripts/bench-windowing.mts",
+    "bench:ci": "node --import tsx scripts/bench-windowing.mts --ci",
     "dev": "tsx src/cli.ts"
   },
   "dependencies": {
