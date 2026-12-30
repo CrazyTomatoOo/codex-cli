@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { basename } from "node:path";
+import { copyFile, mkdir } from "node:fs/promises";
+import { basename, resolve } from "node:path";
 
 import {
   Container,
@@ -19,6 +20,8 @@ import {
   type TuiInputListener,
 } from "@earendil-works/pi-tui";
 
+import { clipboardSuccessMessage, writeClipboardText, type ClipboardDeps, type ClipboardResult } from "../clipboard.js";
+
 import type {
   BackendClient,
   BackendEvent,
@@ -29,7 +32,7 @@ import type {
 import { HistoryPager, type RestoreOutcome } from "../backend/history-pager.js";
 import { InputQueue, type QueuedInput } from "../backend/input-queue.js";
 import { isExpectedTurnMismatchError, isNoActiveTurnError, isNotSteerableError } from "../backend/request-errors.js";
-import { parseFileChanges, SessionStore, type SessionNotice } from "../backend/session-store.js";
+import { parseFileChanges, SessionStore, type SessionItem, type SessionNotice, type SessionTurn } from "../backend/session-store.js";
 import { TurnTracker } from "../backend/turn-tracker.js";
 import { buildUserInput } from "../backend/user-input.js";
 import { createClipboardReader, writeClipboardImage, type ClipboardImage, type ClipboardSource } from "../clipboard.js";
@@ -68,11 +71,28 @@ import { WebSearchCard } from "./cards/web-search.js";
 import { Footer, type FooterActivity, type FooterState } from "./footer.js";
 import type { PlanSummary, RateWindowSummary } from "./footer-segments.js";
 import { HistoryTimeline } from "./history-timeline.js";
+import { createBuiltInSearchBridge, createSearchStyles, SEARCH_SCOPE_HINT, type BuiltInSearchBridge } from "./alt-search.js";
 import { DEFER_REQUEST_KEY, InterruptGate, routeGlobalKey } from "./key-routing.js";
+import {
+  assetsDirectoryFor,
+  exportFileNotice,
+  parseExportArgs,
+  resolveExportPath,
+  writeExportFile,
+  type ParsedExportArgs,
+} from "./export/export-path.js";
+import { buildSessionMarkdown, type ExportMeta } from "./export/markdown-export.js";
+import { ExportHistoryLoader, exportProgressMessage } from "./export/history-loader.js";
+import { dispatchScopedAction, SEARCH_RESULT_SCOPE } from "./keybinding-actions.js";
+import { findPromptJumpTarget } from "./prompt-jump.js";
+import { searchSessionFull, type FullSearchResult } from "./search-full.js";
 import { openExternalUrl, openLocalFile } from "./open-external.js";
 import { ApprovalQueue } from "./overlays/approval-queue.js";
 import { ConflictDialog, type ConflictChoice, type ConflictVariant } from "./overlays/conflict-dialog.js";
+import { ExportTriageOverlay, type ExportTriageChoice } from "./overlays/export-triage.js";
 import { FullViewOverlay } from "./overlays/full-view.js";
+import { SearchInputOverlay } from "./overlays/search-input.js";
+import { SearchResultOverlay, type SearchResultState } from "./overlays/search-result.js";
 import { ImageViewerOverlay } from "./overlays/image-viewer.js";
 import { MermaidZoomOverlay } from "./overlays/mermaid-zoom.js";
 import { SessionPicker } from "./overlays/session-picker.js";
@@ -121,6 +141,10 @@ export interface CreateAppOptions {
   configHome?: string;
   /** Window for the idle double-Ctrl+C exit, default 2000ms. */
   doubleCtrlCWindowMs?: number;
+  /** Clipboard seams; tests inject a fake so nothing touches the real system clipboard. */
+  clipboardWriter?: ClipboardDeps;
+  /** `codex` binary version, shown in the `/export` metadata header. */
+  codexVersion?: string | null;
   /** Clipboard source for `Ctrl+V`; defaults to the native + OS fallback reader. */
   clipboard?: ClipboardSource;
   /** Directory for pasted attachment temp files; defaults to a folder under the OS temp dir. */
@@ -208,6 +232,8 @@ class TuiApp implements App {
   private readonly pager: HistoryPager;
   private readonly readOnlyBanner: ReadOnlyBanner;
   private readonly userItems = new Set<string>();
+  /** Live user-message cards by item id, so `/search-full` can scroll a hit into view. */
+  private readonly userMessageCards = new Map<string, UserMessageCard>();
   private readonly agentCards = new Map<string, AssistantMarkdownCard>();
   private readonly inProgressItems = new Set<string>();
   private readonly turns = new TurnTracker();
@@ -217,6 +243,21 @@ class TuiApp implements App {
   private readOnly = false;
   private pickerOverlay: OverlayHandle | undefined;
   private conflictOverlay: OverlayHandle | undefined;
+
+  private readonly altSearch: BuiltInSearchBridge;
+  private searchInputOverlay: OverlayHandle | undefined;
+  private searchInputInstance: SearchInputOverlay | undefined;
+  private searchResultOverlay: OverlayHandle | undefined;
+  private searchResultInstance: SearchResultOverlay | undefined;
+  private searchHintActive = false;
+  private lastFullSearch: FullSearchResult | undefined;
+  private searchIndex = -1;
+  private searchLoading = false;
+  /** How many explicit 10-turn expansions ran for the current term. */
+  private searchExpandSteps = 0;
+  private exportTriageOverlay: OverlayHandle | undefined;
+  private exportTriageInstance: ExportTriageOverlay | undefined;
+  private exportRetry: (() => Promise<void>) | undefined;
   private switchingSession = false;
   private lastCtrlCAt: number | undefined;
   private readonly interruptGate: InterruptGate;
@@ -259,6 +300,16 @@ class TuiApp implements App {
       wheelScrollLines: "auto",
       scrollToEndIndicator: () => dim("↓ 回到底部"),
       openUrl: (url) => this.openUrlHandler(url),
+      // Theme-mapped built-in search colours; the getter is read on every frame, so `/theme`
+      // restyles matches without rebuilding the TUI.
+      ...createSearchStyles(() => this.themeManager.theme),
+    });
+    this.altSearch = createBuiltInSearchBridge(this.tui, {
+      // One dim, non-modal line in the footer: the built-in search only sees rendered rows.
+      onOpen: () => {
+        this.searchHintActive = true;
+        this.updateFooter({ transient: dim(SEARCH_SCOPE_HINT) });
+      },
     });
 
     this.editor = new Editor(this.tui, buildEditorTheme(this.palette), { paddingX: 1 });
@@ -416,6 +467,24 @@ class TuiApp implements App {
       return undefined;
     }
 
+    // Scoped search-result actions fire only while that overlay owns focus. The Editor keeps
+    // its global Enter: `codex.search-next-full` is never registered outside this scope.
+    if (this.searchResultOverlay !== undefined && this.searchResultOverlay.isFocused()) {
+      const action = dispatchScopedAction(SEARCH_RESULT_SCOPE, data);
+      if (action === "codex.search-next-full") {
+        this.moveFullSearch(1);
+        return { consume: true };
+      }
+      if (action === "codex.search-prev-full") {
+        this.moveFullSearch(-1);
+        return { consume: true };
+      }
+      if (matchesKey(data, "escape") || data === "q") {
+        this.closeSearchResult();
+        return { consume: true };
+      }
+    }
+
     // Modal priority (#21 owns the full tree): while an overlay/picker holds focus, Esc and
     // Ctrl+C belong to that component's minimum-negative rule, not to the global slice.
     if (this.tui.hasOverlay()) {
@@ -428,8 +497,19 @@ class TuiApp implements App {
         this.flash("已复制选中内容");
         return { consume: true };
       }
+      if (matchesKey(data, "ctrl+c") && this.altSearch.isOpen()) {
+        // `keybindings-and-commands.md` §3.1(2): a Ctrl+C in the built-in search closes it
+        // and never exits the TUI.
+        this.altSearch.close();
+        this.requestRender();
+        return { consume: true };
+      }
       if (!matchesKey(data, "ctrl+c")) this.lastCtrlCAt = undefined;
       return undefined;
+    }
+    if (this.searchHintActive && !this.altSearch.isOpen()) {
+      this.searchHintActive = false;
+      if (this.transient === null) this.updateFooter({ transient: null });
     }
     if (matchesKey(data, "f5")) {
       this.cycleDensity();
@@ -626,6 +706,30 @@ class TuiApp implements App {
     }
     if (spec.name === "resume") {
       this.handleResumeCommand(parsed.args);
+      return;
+    }
+    if (spec.name === "search") {
+      this.handleSearchCommand(parsed.args);
+      return;
+    }
+    if (spec.name === "search-full") {
+      this.handleSearchFullCommand(parsed.args);
+      return;
+    }
+    if (spec.name === "prompt-prev") {
+      this.jumpPrompt(-1);
+      return;
+    }
+    if (spec.name === "prompt-next") {
+      this.jumpPrompt(1);
+      return;
+    }
+    if (spec.name === "export") {
+      void this.handleExportCommand(parsed.args);
+      return;
+    }
+    if (spec.name === "export-clipboard") {
+      void this.runExport({ toClipboard: true, args: { path: undefined, compact: false, images: false, force: false } });
       return;
     }
     if (spec.name === "fork") {
@@ -838,13 +942,16 @@ class TuiApp implements App {
             optimistic.markSent();
             this.pendingSteerCards.delete(clientId);
             this.userItems.add(item.id);
+            this.userMessageCards.set(item.id, optimistic);
             this.requestRender();
             return;
           }
         }
         if (this.userItems.has(item.id)) return;
         this.userItems.add(item.id);
-        this.appendToTimeline(new UserMessageCard(item.text, { palette: this.palette }));
+        const card = new UserMessageCard(item.text, { palette: this.palette });
+        this.userMessageCards.set(item.id, card);
+        this.appendToTimeline(card);
         this.appendUserImageCards(item.id, item.images ?? []);
         return;
       }
@@ -1616,10 +1723,14 @@ class TuiApp implements App {
   }
 
   private resetTimeline(): void {
+    this.closeSearchInput();
+    this.closeSearchResult();
+    this.closeExportTriage();
     this.historyTimeline?.dispose();
     for (const card of this.commandCards.values()) void card.dispose();
     this.timeline.clear();
     this.userItems.clear();
+    this.userMessageCards.clear();
     this.agentCards.clear();
     this.inProgressItems.clear();
     this.pendingSteerCards.clear();
@@ -1894,6 +2005,9 @@ class TuiApp implements App {
       height,
       requestRender: () => this.requestRender(),
       notify: (message: string) => this.flash(message),
+      // Card `[复制]` / full-view `c` share the anti-truncation clipboard path. The overlay
+      // prints its own "已复制 X" toast, so this call only reports a large-text fallback note.
+      copyText: (text: string) => this.copyToClipboard(text).then(() => undefined),
       onClose: () => this.closeFullView(),
     };
     // Mermaid documents read untruncated diagram lines and pan instead of soft-wrapping.
@@ -1921,6 +2035,416 @@ class TuiApp implements App {
     this.requestRender();
   }
 
+  // ── transcript search, prompt jump and full-card search ───────────────────
+
+  private handleSearchCommand(args: readonly string[]): void {
+    if (!this.altSearch.supported) {
+      this.flash("当前 pi-tui 版本不支持内建搜索");
+      return;
+    }
+    const term = args.join(" ").trim();
+    this.altSearch.open(term === "" ? undefined : term);
+    this.requestRender();
+  }
+
+  private handleSearchFullCommand(args: readonly string[]): void {
+    const term = args.join(" ").trim();
+    if (term === "") {
+      this.openSearchInput();
+      return;
+    }
+    this.runFullSearch(term);
+  }
+
+  private openSearchInput(): void {
+    if (this.searchInputOverlay !== undefined) return;
+    const overlay = new SearchInputOverlay({
+      theme: this.themeManager.theme,
+      onSubmit: (term) => {
+        this.closeSearchInput();
+        this.runFullSearch(term);
+      },
+      onCancel: () => this.closeSearchInput(),
+    });
+    this.searchInputInstance = overlay;
+    this.searchInputOverlay = this.tui.showOverlay(overlay, {
+      width: "60%",
+      minWidth: 40,
+      anchor: "center",
+      margin: 1,
+    });
+    this.requestRender();
+  }
+
+  private closeSearchInput(): void {
+    const overlay = this.searchInputOverlay;
+    this.searchInputOverlay = undefined;
+    this.searchInputInstance = undefined;
+    overlay?.hide();
+    this.tui.setFocus(this.editor);
+    this.requestRender();
+  }
+
+  private runFullSearch(term: string): void {
+    this.lastFullSearch = searchSessionFull(this.session.turns, term);
+    this.searchExpandSteps = 0;
+    this.searchIndex = this.lastFullSearch.hits.length > 0 ? 0 : -1;
+    this.showSearchResult();
+    if (this.searchIndex >= 0) this.focusFullHit();
+  }
+
+  private showSearchResult(): void {
+    const state = this.searchResultState();
+    if (this.searchResultOverlay !== undefined) {
+      this.searchResultInstance?.update(state);
+      this.requestRender();
+      return;
+    }
+    const overlay = new SearchResultOverlay({
+      state,
+      theme: this.themeManager.theme,
+      onClose: () => this.closeSearchResult(),
+      onLoadOlder: () => {
+        void this.loadOlderAndSearch();
+      },
+    });
+    this.searchResultInstance = overlay;
+    this.searchResultOverlay = this.tui.showOverlay(overlay, {
+      width: "92%",
+      maxHeight: 4,
+      anchor: "bottom-left",
+      margin: { bottom: 1, left: 2 },
+    });
+    this.requestRender();
+  }
+
+  private searchResultState(): SearchResultState {
+    const result = this.lastFullSearch;
+    const hit = result === undefined ? undefined : result.hits[this.searchIndex];
+    return {
+      term: result?.term ?? "",
+      index: this.searchIndex,
+      total: result?.hits.length ?? 0,
+      label: hit?.label ?? "",
+      searchedTurns: this.session.turns.length,
+      expanded: this.searchExpandSteps > 0,
+      canLoadOlder: !this.searchLoading && this.session.nextCursor !== null,
+      atBeginning: this.session.nextCursor === null,
+      loadingOlder: this.searchLoading,
+    };
+  }
+
+  private closeSearchResult(): void {
+    const overlay = this.searchResultOverlay;
+    this.searchResultOverlay = undefined;
+    this.searchResultInstance = undefined;
+    overlay?.hide();
+    this.lastFullSearch = undefined;
+    this.searchIndex = -1;
+    this.searchLoading = false;
+    this.tui.setFocus(this.editor);
+    this.requestRender();
+  }
+
+  /** Pins the current hit's card open, scrolls it into view and refreshes the status line. */
+  private focusFullHit(): void {
+    const hit = this.lastFullSearch?.hits[this.searchIndex];
+    if (hit === undefined) return;
+    this.pins.set(hit.itemId, "pinned-open");
+    this.invalidateTimeline();
+    this.revealItem(hit.itemId);
+    this.showSearchResult();
+    this.requestRender();
+  }
+
+  private moveFullSearch(direction: -1 | 1): void {
+    const total = this.lastFullSearch?.hits.length ?? 0;
+    if (total === 0) return;
+    this.searchIndex = (this.searchIndex + direction + total) % total;
+    this.focusFullHit();
+  }
+
+  /**
+   * `codex.load-older-and-search`: one explicit step of 10 older turns, then the new page is
+   * searched **first** and the search stops on a hit. Nothing here ever loads the whole history.
+   */
+  private async loadOlderAndSearch(): Promise<void> {
+    if (this.searchLoading) return;
+    const result = this.lastFullSearch;
+    if (result === undefined) return;
+    if (this.session.nextCursor === null) {
+      this.flash("已检索至会话开头");
+      this.showSearchResult();
+      return;
+    }
+    if (this.historyTimeline?.isLoadingMore === true) {
+      this.flash("正在加载更早历史，请稍候");
+      return;
+    }
+
+    this.searchLoading = true;
+    this.showSearchResult();
+    const headBefore = this.session.turns[0]?.id;
+    try {
+      if (this.historyTimeline !== undefined) {
+        await this.historyTimeline.loadOlder(SEARCH_EXPANSION_TURNS);
+        if (this.historyTimeline.loadFailed) {
+          this.searchLoading = false;
+          this.showSearchResult();
+          return;
+        }
+      } else {
+        const outcome = await this.pager.loadOlderPage({ limit: SEARCH_EXPANSION_TURNS });
+        if (outcome.kind === "error" || outcome.kind === "legacy-unsupported") {
+          this.flash(outcome.message);
+          this.searchLoading = false;
+          this.showSearchResult();
+          return;
+        }
+      }
+    } finally {
+      this.searchLoading = false;
+    }
+
+    const page = turnsBefore(this.session.turns, headBefore);
+    const pageResult = searchSessionFull(page, result.term);
+    this.searchExpandSteps += 1;
+    this.lastFullSearch = {
+      term: result.term,
+      hits: [...pageResult.hits, ...result.hits],
+      searchedTurns: this.session.turns.length,
+    };
+    this.searchIndex = pageResult.hits.length > 0 ? 0 : -1;
+    this.showSearchResult();
+    if (pageResult.hits.length > 0) this.focusFullHit();
+    else this.flash(`已向上检索至 ${String(this.session.turns.length)} 轮，仍未找到匹配`);
+    this.requestRender();
+  }
+
+  /** Scrolls the row holding an item's card to the top of the viewport. */
+  private revealItem(itemId: string): boolean {
+    const width = this.scroll.getContentWidth(Math.max(1, this.options.terminal.columns));
+    let row = 0;
+    for (const child of this.timeline.children) {
+      if (this.historyTimeline !== undefined && child === this.historyTimeline) {
+        const offset = this.historyTimeline.offsetOfItem(itemId, width);
+        if (offset !== undefined) {
+          this.scroll.scrollTo(row + offset, { disableFollow: true });
+          return true;
+        }
+      } else if (this.liveComponentForItem(itemId) === child) {
+        this.scroll.scrollTo(row, { disableFollow: true });
+        return true;
+      }
+      row += child.render(width).length;
+    }
+    return false;
+  }
+
+  private liveComponentForItem(itemId: string): Component | undefined {
+    return this.structuredCards.get(itemId) ?? this.agentCards.get(itemId) ?? this.userMessageCards.get(itemId);
+  }
+
+  /** `/prompt-prev` / `/prompt-next`: the OSC 133 jump, without touching private TUI state. */
+  private jumpPrompt(direction: -1 | 1): void {
+    const width = this.scroll.getContentWidth(Math.max(1, this.options.terminal.columns));
+    const lines = this.timeline.render(width);
+    const target = findPromptJumpTarget(lines, this.scroll.scrollTop, direction);
+    if (target === undefined) {
+      this.flash(direction < 0 ? "已到第一条你的消息" : "已到最后一条你的消息");
+      return;
+    }
+    this.scroll.scrollTo(target, { disableFollow: true });
+    this.requestRender();
+  }
+
+  // ── /export and /export-clipboard ─────────────────────────────────────────
+
+  private async handleExportCommand(args: readonly string[]): Promise<void> {
+    const parsed = parseExportArgs(args);
+    if ("error" in parsed) {
+      this.flash(parsed.error);
+      this.restoreDraft(`/export ${args.join(" ")}`.trim());
+      return;
+    }
+    await this.runExport({ toClipboard: false, args: parsed });
+  }
+
+  /**
+   * Loads the remaining history in the data layer (never mounted), assembles the archive and
+   * writes it — or hands the failure to the retry/partial/cancel triage instead of writing a
+   * truncated file.
+   */
+  private async runExport(job: { toClipboard: boolean; args: ParsedExportArgs }): Promise<void> {
+    this.exportRetry = () => this.runExport(job);
+    if (this.session.nextCursor !== null) this.flash(exportProgressMessage(0));
+    const loader = new ExportHistoryLoader({
+      port: this.options.backend,
+      store: this.session,
+      onProgress: (count) => this.flash(exportProgressMessage(count)),
+    });
+    const outcome = await loader.loadRemaining();
+    if (outcome.kind === "partial") {
+      this.showExportTriage(job, { loadedTurns: this.session.turns.length, message: outcome.message });
+      return;
+    }
+    if (outcome.kind === "cancelled") {
+      this.session.clearExportHistory();
+      this.flash("已取消导出");
+      return;
+    }
+    await this.finishExport(job, null);
+  }
+
+  private showExportTriage(
+    job: { toClipboard: boolean; args: ParsedExportArgs },
+    partial: { loadedTurns: number; message: string },
+  ): void {
+    if (this.exportTriageOverlay !== undefined) return;
+    const overlay = new ExportTriageOverlay({
+      loadedTurns: partial.loadedTurns,
+      message: partial.message,
+      theme: this.themeManager.theme,
+      onChoose: (choice: ExportTriageChoice) => {
+        this.closeExportTriage();
+        if (choice === "cancel") {
+          this.session.clearExportHistory();
+          this.flash("已取消导出");
+          return;
+        }
+        if (choice === "retry") {
+          void (this.exportRetry?.() ?? Promise.resolve());
+          return;
+        }
+        void this.finishExport(job, { loadedTurns: partial.loadedTurns, error: partial.message });
+      },
+    });
+    this.exportTriageInstance = overlay;
+    this.exportTriageOverlay = this.tui.showOverlay(overlay, { width: "80%", anchor: "center", margin: 1 });
+    this.requestRender();
+  }
+
+  private closeExportTriage(): void {
+    const overlay = this.exportTriageOverlay;
+    this.exportTriageOverlay = undefined;
+    this.exportTriageInstance = undefined;
+    overlay?.hide();
+    this.tui.setFocus(this.editor);
+    this.requestRender();
+  }
+
+  private async finishExport(
+    job: { toClipboard: boolean; args: ParsedExportArgs },
+    partial: { loadedTurns: number; error: string } | null,
+  ): Promise<void> {
+    const exportedAt = new Date(this.clock.now());
+    const meta = this.exportMeta(exportedAt);
+    const turns = this.session.exportTurns;
+
+    if (job.toClipboard) {
+      const markdown = await buildSessionMarkdown(turns, meta, {
+        compact: false,
+        commandOutput: (item) => this.readFullCommandOutput(item),
+      });
+      this.session.clearExportHistory();
+      const result = await this.copyToClipboard(markdown);
+      if (result !== undefined) this.flash(clipboardSuccessMessage("会话 Markdown", result.bytes));
+      return;
+    }
+
+    const filePath = resolveExportPath({
+      cwd: this.exportCwd(),
+      threadId: meta.threadId,
+      now: exportedAt,
+      pathArg: job.args.path,
+    });
+    const imagePath = job.args.images ? await this.copyExportImages(filePath) : undefined;
+    const markdown = await buildSessionMarkdown(turns, meta, {
+      compact: job.args.compact,
+      ...(imagePath === undefined ? {} : { imagePath }),
+      commandOutput: (item) => this.readFullCommandOutput(item),
+      ...(partial === null ? {} : { partial }),
+    });
+    const written = await writeExportFile(filePath, markdown, { force: job.args.force });
+    this.session.clearExportHistory();
+
+    if (written.kind === "exists") {
+      // Guidance first (a long path would truncate it away in the 1-line flash), the exact
+      // path in the timeline notice.
+      this.flash("文件已存在（可加 --force 覆盖，或不传路径生成带新时间戳的文件）");
+      this.appendNotice(`文件已存在：${written.path}`, dim);
+      this.restoreDraft(exportCommandText(job.args));
+      return;
+    }
+    // The notice carries the OSC 8 file:// link itself; never auto-launch an editor.
+    this.appendNotice(exportFileNotice(written.path), (text) => text);
+    this.flash(`已导出 Markdown：${written.path}`);
+    this.requestRender();
+  }
+
+  private exportMeta(exportedAt: Date): ExportMeta {
+    return {
+      threadId: this.currentThread.threadId,
+      exportedAt,
+      model: this.currentThread.model,
+      reasoningEffort: this.currentThread.reasoningEffort,
+      cwd: this.options.cwd,
+      gitBranch: this.options.gitBranch ?? null,
+      codexVersion: this.options.codexVersion ?? null,
+    };
+  }
+
+  private exportCwd(): string {
+    return this.options.cwd;
+  }
+
+  /** `--images`: copy every local attachment into `<file>-assets/` and reference it relatively. */
+  private async copyExportImages(filePath: string): Promise<(path: string) => string> {
+    const directory = assetsDirectoryFor(filePath);
+    const mapping = new Map<string, string>();
+    for (const turn of this.session.exportTurns) {
+      for (const item of turn.items) {
+        if (item.kind !== "userMessage") continue;
+        for (const path of item.images) {
+          if (mapping.has(path)) continue;
+          const name = basename(path);
+          try {
+            await mkdir(directory, { recursive: true });
+            await copyFile(path, resolve(directory, name));
+            mapping.set(path, `${basename(directory)}/${name}`);
+          } catch {
+            // A missing source keeps its literal path instead of losing the reference.
+            mapping.set(path, path);
+          }
+        }
+      }
+    }
+    return (path) => mapping.get(path) ?? path;
+  }
+
+  /** Live cards may have spilled to disk; read the whole buffer back, else use the data model. */
+  private readFullCommandOutput(item: Extract<SessionItem, { kind: "commandExecution" }>): Promise<string> {
+    const card = this.commandCards.get(item.id);
+    if (card === undefined) return Promise.resolve(item.aggregatedOutput);
+    return card.output.readFull().catch(() => item.aggregatedOutput);
+  }
+
+  private async copyToClipboard(text: string): Promise<ClipboardResult | undefined> {
+    const injected = this.options.clipboardWriter;
+    const deps: ClipboardDeps = {
+      ...injected,
+      osc52: injected?.osc52 ?? ((sequence: string) => this.options.terminal.write(sequence)),
+    };
+    try {
+      const result = await writeClipboardText(text, deps);
+      if (result.note !== undefined) this.flash(result.note);
+      return result;
+    } catch (error) {
+      this.flash(`复制失败：${messageOf(error)}`);
+      return undefined;
+    }
+  }
+
   private requestRender(): void {
     if (this.shuttingDown) return;
     this.tui.requestRender();
@@ -1945,6 +2469,12 @@ class TuiApp implements App {
     this.fullViewInstance?.dispose();
     this.fullViewOverlay = undefined;
     this.fullViewInstance = undefined;
+    this.searchInputOverlay = undefined;
+    this.searchInputInstance = undefined;
+    this.searchResultOverlay = undefined;
+    this.searchResultInstance = undefined;
+    this.exportTriageOverlay = undefined;
+    this.exportTriageInstance = undefined;
     this.historyTimeline?.dispose();
     for (const card of this.commandCards.values()) void card.dispose();
     this.fileChangeCards.clear();
@@ -1973,6 +2503,28 @@ class TuiApp implements App {
       }
     })();
   }
+}
+
+/** `/search-full` progressive expansion step (`search-and-export.md` §1.3). */
+const SEARCH_EXPANSION_TURNS = 10;
+
+/** Oldest-first turns that were prepended above `firstId` (the previous head). */
+function turnsBefore(turns: readonly SessionTurn[], firstId: string | undefined): readonly SessionTurn[] {
+  if (firstId === undefined) return [];
+  const index = turns.findIndex((turn) => turn.id === firstId);
+  return index <= 0 ? [] : turns.slice(0, index);
+}
+
+/** Rebuilds the `/export` line so a refused overwrite keeps the user's arguments editable. */
+function exportCommandText(args: ParsedExportArgs): string {
+  const parts = [
+    "export",
+    ...(args.path === undefined ? [] : [args.path]),
+    ...(args.compact ? ["--compact"] : []),
+    ...(args.images ? ["--images"] : []),
+    ...(args.force ? ["--force"] : []),
+  ];
+  return `/${parts.join(" ")}`;
 }
 
 const THEME_LABELS: Record<string, string> = {

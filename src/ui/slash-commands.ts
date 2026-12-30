@@ -22,6 +22,12 @@ export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
   { name: "context-style", aliases: [], description: "切换 context 指示器 bar / ring" },
   { name: "density", aliases: [], description: "切换信息密度 compact / standard / verbose（仅本次会话）" },
   { name: "reset-pins", aliases: [], description: "清除所有卡片的手动固定状态" },
+  { name: "search", aliases: [], description: "打开内建搜索；/search <关键词> 打开并预填" },
+  { name: "search-full", aliases: [], description: "全文搜索卡片原始数据（含折叠的命令输出与 diff）" },
+  { name: "prompt-prev", aliases: [], description: "跳到上一条你的消息（OSC 133）" },
+  { name: "prompt-next", aliases: [], description: "跳到下一条你的消息（OSC 133）" },
+  { name: "export", aliases: [], description: "导出 Markdown 会话记录（默认 cwd，未加 --force 不覆盖）" },
+  { name: "export-clipboard", aliases: ["copy-session"], description: "把完整会话 Markdown 复制到剪贴板（别名 /copy-session）" },
 ];
 
 export interface ParsedSlashCommand {

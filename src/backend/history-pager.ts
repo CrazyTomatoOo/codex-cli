@@ -66,7 +66,7 @@ export const LEGACY_PAGING_MESSAGE =
 /** The narrow seam the timeline needs for upward paging (also satisfied by test doubles). */
 export interface OlderPageSource {
   readonly canLoadOlder: boolean;
-  loadOlderPage(): Promise<OlderPageOutcome>;
+  loadOlderPage(options?: { readonly limit?: number }): Promise<OlderPageOutcome>;
 }
 
 export class HistoryPager implements OlderPageSource {
@@ -142,8 +142,9 @@ export class HistoryPager implements OlderPageSource {
   /**
    * Loads the next older page. The cursor is read from and written back to the store
    * verbatim; a failure leaves it unchanged so a retry asks for the same page.
+   * `options.limit` overrides the page size for one call (`/search-full` expands by 10 turns).
    */
-  async loadOlderPage(): Promise<OlderPageOutcome> {
+  async loadOlderPage(options: { readonly limit?: number } = {}): Promise<OlderPageOutcome> {
     if (this.inFlight) return { kind: "busy" };
     const cursor = this.store.nextCursor;
     const threadId = this.store.threadId;
@@ -154,7 +155,7 @@ export class HistoryPager implements OlderPageSource {
       const page = await this.fetchPage({
         threadId,
         cursor,
-        limit: this.pageLimit,
+        limit: options.limit ?? this.pageLimit,
         sortDirection: "desc",
         itemsView: "full",
       });
