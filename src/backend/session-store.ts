@@ -59,6 +59,8 @@ export type SessionItem =
       readonly kind: "userMessage";
       readonly clientId: string | null;
       readonly text: string;
+      /** Local attachment paths (`localImage` content parts), written literally by `/export`. */
+      readonly imagePaths: readonly string[];
     })
   | (SessionItemBase & { readonly kind: "agentMessage"; readonly text: string; readonly phase: string | null })
   | (SessionItemBase & {
@@ -138,6 +140,12 @@ export class SessionStore {
   private nextCursorValue: string | null = null;
   private readonly turnList: MutableTurn[] = [];
   private readonly turnsById = new Map<string, MutableTurn>();
+  /**
+   * Export-only older turns (`/export` loads the whole history without mounting it). Kept in a
+   * detached list so the visible timeline, its cache and `nextCursor` are untouched.
+   */
+  private readonly exportTurnList: MutableTurn[] = [];
+  private readonly exportTurnsById = new Map<string, MutableTurn>();
   private readonly itemIndex = new Map<string, { readonly turnId: string; readonly item: SessionItem }>();
   private readonly noticeList: SessionNotice[] = [];
   private revisionValue = 0;
@@ -176,6 +184,18 @@ export class SessionStore {
     return this.nextCursorValue;
   }
 
+  /**
+   * Loaded history plus every older page the export loader fetched, ascending and merged by
+   * `turn.id`/`item.id`. The mounted timeline never reads this: `/export` may load the whole
+   * conversation without changing what the user sees or where they are scrolled.
+   */
+  get exportTurns(): readonly SessionTurn[] {
+    if (this.exportTurnList.length === 0) return this.turnList;
+    // An overlapping page boundary keeps the mounted turn: it holds the live streamed deltas.
+    const older = this.exportTurnList.filter((turn) => !this.turnsById.has(turn.id));
+    return older.length === 0 ? this.turnList : [...older, ...this.turnList];
+  }
+
   /** Monotonic store revision; increments on every mutation (for render caches). */
   get revision(): number {
     return this.revisionValue;
@@ -202,6 +222,8 @@ export class SessionStore {
     this.nextCursorValue = null;
     this.turnList.length = 0;
     this.turnsById.clear();
+    this.exportTurnList.length = 0;
+    this.exportTurnsById.clear();
     this.itemIndex.clear();
     this.noticeList.length = 0;
     this.touch();
@@ -231,6 +253,42 @@ export class SessionStore {
     this.turnList.push(...merged);
     this.nextCursorValue = nextCursor;
     this.touch();
+  }
+
+  /**
+   * Prepends an older ascending page **for export only** (`/export` pre-load).
+   *
+   * Merges by `turn.id`/`item.id` into a detached list: the mounted `turns`, `turnsById`,
+   * `itemIndex` and `nextCursor` stay exactly as they were, so the timeline does not re-render
+   * and the scroll position cannot move. Callers drop the extra data with `clearExportHistory()`
+   * once the file is written.
+   */
+  prependExportHistory(turns: readonly unknown[]): void {
+    const fresh: MutableTurn[] = [];
+    for (const raw of turns) {
+      const record = asRecord(raw);
+      const id = asString(record?.id);
+      if (record === undefined || id === undefined) continue;
+
+      let turn = this.exportTurnsById.get(id);
+      if (turn === undefined) {
+        turn = { id, status: "inProgress", items: [], error: null, plan: null, startedAt: null, completedAt: null };
+        this.exportTurnsById.set(id, turn);
+        fresh.push(turn);
+      }
+      applyDetachedTurnRecord(turn, record);
+    }
+    if (fresh.length === 0) return;
+    const freshIds = new Set(fresh.map((turn) => turn.id));
+    const merged = [...fresh, ...this.exportTurnList.filter((turn) => !freshIds.has(turn.id))];
+    this.exportTurnList.length = 0;
+    this.exportTurnList.push(...merged);
+  }
+
+  /** Drops the export-only history (called after the file is written or the export is cancelled). */
+  clearExportHistory(): void {
+    this.exportTurnList.length = 0;
+    this.exportTurnsById.clear();
   }
 
   upsertTurn(raw: unknown): SessionTurn {
@@ -621,8 +679,40 @@ function mergeItem(existing: SessionItem, next: SessionItem): SessionItem {
         revision: existing.revision + 1,
       };
     }
+    case "userMessage": {
+      const previous = existing.kind === "userMessage" ? existing : undefined;
+      return {
+        ...next,
+        imagePaths: next.imagePaths.length > 0 ? next.imagePaths : (previous?.imagePaths ?? []),
+        revision: existing.revision + 1,
+      };
+    }
     default:
       return { ...next, revision: existing.revision + 1 };
+  }
+}
+
+/** Applies a wire turn payload to a detached (export-only) turn without touching the indexes. */
+function applyDetachedTurnRecord(turn: MutableTurn, record: Readonly<Record<string, unknown>>): void {
+  turn.status = normalizeTurnStatus(asString(record.status));
+  turn.startedAt = asNumber(record.startedAt) ?? turn.startedAt;
+  turn.completedAt = asNumber(record.completedAt) ?? turn.completedAt;
+  turn.error = parseTurnError(record.error) ?? turn.error;
+  if (Array.isArray(record.plan)) {
+    turn.plan = (record.plan as readonly unknown[]).flatMap((raw) => {
+      const step = asString(asRecord(raw)?.step);
+      if (step === undefined) return [];
+      const status = asString(asRecord(raw)?.status);
+      return [{ step, status: status === "inProgress" || status === "completed" ? status : "pending" } satisfies SessionPlanStep];
+    });
+  }
+
+  for (const raw of asArray(record.items) ?? []) {
+    const item = parseItem(raw);
+    if (item === undefined) continue;
+    const index = turn.items.findIndex((existing) => existing.id === item.id);
+    if (index === -1) turn.items.push(item);
+    else turn.items[index] = mergeItem(turn.items[index]!, item);
   }
 }
 
@@ -661,10 +751,14 @@ function parseItem(raw: unknown): SessionItem | undefined {
 
   switch (type) {
     case "userMessage": {
-      const text = (asArray(record.content) ?? [])
-        .map((part) => asString(asRecord(part)?.text) ?? "")
-        .join("");
-      return { ...base, kind: "userMessage", clientId: asString(record.clientId) ?? null, text };
+      const parts = asArray(record.content) ?? [];
+      const text = parts.map((part) => asString(asRecord(part)?.text) ?? "").join("");
+      const imagePaths = parts.flatMap((part) => {
+        const partRecord = asRecord(part);
+        const path = asString(partRecord?.path);
+        return partRecord?.type === "localImage" && path !== undefined ? [path] : [];
+      });
+      return { ...base, kind: "userMessage", clientId: asString(record.clientId) ?? null, text, imagePaths };
     }
     case "agentMessage":
       return { ...base, kind: "agentMessage", text: asString(record.text) ?? "", phase: asString(record.phase) ?? null };

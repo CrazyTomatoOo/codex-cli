@@ -429,7 +429,18 @@ export function mapItem(rawItem: unknown): StreamItem | undefined {
       const parts = asArray(item.content) ?? [];
       const text = parts.map((part) => asString(asRecord(part)?.text) ?? "").join("");
       const clientId = asString(item.clientId);
-      return { kind: "user-message", id, text, ...(clientId === undefined ? {} : { clientId }) };
+      const imagePaths = parts.flatMap((part) => {
+        const record = asRecord(part);
+        const path = asString(record?.path);
+        return record?.type === "localImage" && path !== undefined ? [path] : [];
+      });
+      return {
+        kind: "user-message",
+        id,
+        text,
+        ...(clientId === undefined ? {} : { clientId }),
+        ...(imagePaths.length === 0 ? {} : { imagePaths }),
+      };
     }
     case "agentMessage":
       return { kind: "agent-message", id, text: asString(item.text) ?? "" };

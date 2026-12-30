@@ -160,6 +160,22 @@ export class HistoryTimeline implements Component {
   }
 
   /**
+   * Visual row of an item's card inside this block (0-based, including the top entry area), or
+   * `undefined` when the item has no card here. `/search-full` uses it to scroll a hit into view
+   * without reaching into private scroll-view state.
+   */
+  offsetOfItem(itemId: string, width: number): number | undefined {
+    const effectiveWidth = Math.max(1, Math.floor(width));
+    let row = this.topArea(effectiveWidth).length;
+    for (const view of this.turnViews) {
+      const offset = view.offsetOfItem(itemId, effectiveWidth);
+      if (offset !== undefined) return row + offset;
+      row += view.render(effectiveWidth).length;
+    }
+    return undefined;
+  }
+
+  /**
    * Called after input that may have scrolled the timeline. Fires once per crossing of the
    * threshold; keeps the loaded state untouched when there is no cursor or a request is live.
    */
@@ -170,8 +186,11 @@ export class HistoryTimeline implements Component {
     return true;
   }
 
-  /** Loads one older page and keeps the viewport anchored. Returns after the page settles. */
-  async loadOlder(): Promise<void> {
+  /**
+   * Loads one older page and keeps the viewport anchored. Returns after the page settles.
+   * `pageLimit` defaults to the pager's 5-turn page; `/search-full` asks for its own 10-turn step.
+   */
+  async loadOlder(pageLimit?: number): Promise<void> {
     if (this.loadPromise !== undefined) return this.loadPromise;
     if (this.loading || !this.pager.canLoadOlder) return;
 
@@ -185,7 +204,7 @@ export class HistoryTimeline implements Component {
     const linesBefore = this.contentLineCount(width);
 
     const promise = (async () => {
-      const outcome = await this.pager.loadOlderPage();
+      const outcome = await this.pager.loadOlderPage(pageLimit === undefined ? undefined : { limit: pageLimit });
       if (outcome.kind === "page") {
         this.rebuildViews();
         const addedLines = this.contentLineCount(width) - linesBefore;
@@ -256,11 +275,18 @@ export class HistoryTimeline implements Component {
 /** One restored Turn; its cards are built once from the snapshot and cached by width. */
 class HistoryTurnView implements Component {
   private readonly views: readonly Component[];
+  /** `startView` is the index of the first component rendered for `itemId`. */
+  private readonly itemStarts: readonly { readonly itemId: string; readonly startView: number }[];
   private cache: { width: number; lines: readonly string[] } | undefined;
 
   constructor(turn: SessionTurn, context: CardContext) {
     const views: Component[] = [];
-    for (const item of turn.items) views.push(...createHistoryItemViews(turn, item, context));
+    const itemStarts: { itemId: string; startView: number }[] = [];
+    for (const item of turn.items) {
+      itemStarts.push({ itemId: item.id, startView: views.length });
+      views.push(...createHistoryItemViews(turn, item, context));
+    }
+    this.itemStarts = itemStarts;
 
     if (turn.plan !== null && turn.plan.length > 0) {
       const planCard = new PlanCard({ id: `plan-${turn.id}`, context });
@@ -285,6 +311,17 @@ class HistoryTurnView implements Component {
     }
     views.push(new StaticLines([""]));
     this.views = views;
+  }
+
+  /** Row where the card for `itemId` starts, relative to this turn block. */
+  offsetOfItem(itemId: string, width: number): number | undefined {
+    const start = this.itemStarts.find((entry) => entry.itemId === itemId);
+    if (start === undefined) return undefined;
+    let row = 0;
+    for (let index = 0; index < start.startView; index++) {
+      row += (this.views[index]?.render(width) ?? []).length;
+    }
+    return row;
   }
 
   invalidate(): void {
