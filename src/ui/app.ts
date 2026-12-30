@@ -571,15 +571,17 @@ class TuiApp implements App {
       copyCard: (card) => {
         void this.copyCardText(card);
       },
-      // A mouse click selects without forcing card mode; while the mode is on, the same
-      // click moves the selection (focus + invalidation included) instead of a raw write.
+      // A mouse click selects without forcing card mode. Inside card mode the click moves the
+      // real selection (focus, sync and invalidation via `applyCardSelection`); outside it,
+      // only the two affected cards' cache keys change — invalidating every card here would
+      // re-highlight the whole mounted window on a single click.
       selectCard: (id) => {
         this.cardContext.selectedId = id;
         if (this.cardSelection.isActive) {
           this.cardSelection.select(id);
           this.applyCardSelection();
         } else {
-          this.invalidateTimeline();
+          this.requestRender();
         }
       },
       // A non-TTY `rows` is `undefined`; `Math.floor(undefined * 0.5)` would make every image
