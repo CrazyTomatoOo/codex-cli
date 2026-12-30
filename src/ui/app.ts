@@ -71,8 +71,8 @@ import { WebSearchCard } from "./cards/web-search.js";
 import { Footer, type FooterActivity, type FooterState } from "./footer.js";
 import type { PlanSummary, RateWindowSummary } from "./footer-segments.js";
 import { HistoryTimeline } from "./history-timeline.js";
-import { InterruptGate, routeGlobalKey } from "./key-routing.js";
 import { createBuiltInSearchBridge, createSearchStyles, SEARCH_SCOPE_HINT, type BuiltInSearchBridge } from "./alt-search.js";
+import { DEFER_REQUEST_KEY, InterruptGate, routeGlobalKey } from "./key-routing.js";
 import {
   assetsDirectoryFor,
   exportFileNotice,
@@ -86,7 +86,7 @@ import { ExportHistoryLoader, exportProgressMessage } from "./export/history-loa
 import { dispatchScopedAction, SEARCH_RESULT_SCOPE } from "./keybinding-actions.js";
 import { findPromptJumpTarget } from "./prompt-jump.js";
 import { searchSessionFull, type FullSearchResult } from "./search-full.js";
-import { openLocalFile } from "./open-external.js";
+import { openExternalUrl, openLocalFile } from "./open-external.js";
 import { ApprovalQueue } from "./overlays/approval-queue.js";
 import { ConflictDialog, type ConflictChoice, type ConflictVariant } from "./overlays/conflict-dialog.js";
 import { ExportTriageOverlay, type ExportTriageChoice } from "./overlays/export-triage.js";
@@ -101,6 +101,7 @@ import { ThemePickerOverlay, type ThemePickerItem } from "./overlays/theme-picke
 import { PinStore } from "./pins.js";
 import { RateLimitPoller } from "./rate-limits.js";
 import { ReadOnlyBanner } from "./read-only-banner.js";
+import { SuspendedBanner } from "./suspended-banner.js";
 import { findSlashCommand, isQuitCommand, parseSlashCommand } from "./slash-commands.js";
 import { ThemeManager } from "../render/theme-manager.js";
 
@@ -150,6 +151,8 @@ export interface CreateAppOptions {
   attachmentDir?: string;
   /** Force the restricted image preview even on Kitty terminals (tests / user override). */
   forceImageFallback?: boolean;
+  /** Opens web links (OSC 8 clicks and MCP URL elicitations); defaults to the OS launcher. */
+  openUrl?: (url: string) => void;
 }
 
 export interface AppExit {
@@ -208,11 +211,13 @@ class TuiApp implements App {
   private readonly approvals: ApprovalQueue;
   private readonly queue = new InputQueue();
   private readonly queuePreview: QueuePreviewBar;
+  private readonly suspendedBanner: SuspendedBanner;
   private readonly attachments = new AttachmentStore();
   private readonly chips: AttachmentChipBar;
   private readonly clipboard: ClipboardSource;
   private readonly attachmentDir: string | undefined;
   private readonly forceImageFallback: boolean;
+  private readonly openUrlHandler: (url: string) => void;
   private readonly imageCards = new Set<string>();
   private imageViewerOverlay: OverlayHandle | undefined;
   private imageViewerInstance: ImageViewerOverlay | undefined;
@@ -288,11 +293,13 @@ class TuiApp implements App {
     this.pager = new HistoryPager({ port: options.backend, store: this.session });
     this.readOnlyBanner = new ReadOnlyBanner();
 
+    this.openUrlHandler = options.openUrl ?? ((url: string) => void openExternalUrl(url));
     this.tui = new TuiAltScreen(options.terminal, false, undefined, {
       mouse: true,
       copyOnSelect: true,
       wheelScrollLines: "auto",
       scrollToEndIndicator: () => dim("↓ 回到底部"),
+      openUrl: (url) => this.openUrlHandler(url),
       // Theme-mapped built-in search colours; the getter is read on every frame, so `/theme`
       // restyles matches without rebuilding the TUI.
       ...createSearchStyles(() => this.themeManager.theme),
@@ -318,6 +325,7 @@ class TuiApp implements App {
       isCurrentThread: (threadId) => threadId === this.currentThread.threadId,
       getFileChanges: (itemId) => this.fileChangeCards.get(itemId)?.changes ?? [],
       clock: this.clock,
+      openUrl: (url) => this.openUrlHandler(url),
     });
 
     this.clipboard = options.clipboard ?? createClipboardReader();
@@ -333,6 +341,14 @@ class TuiApp implements App {
       },
       onClear: () => {
         this.attachments.clear();
+        this.requestRender();
+      },
+    });
+    this.suspendedBanner = new SuspendedBanner({
+      count: () => this.approvals.deferredCount,
+      theme: () => this.themeManager.theme as Theme,
+      onRestore: () => {
+        this.approvals.restoreDeferred();
         this.requestRender();
       },
     });
@@ -390,6 +406,7 @@ class TuiApp implements App {
         { component: this.scroll, basis: "auto", grow: 1 },
         { component: this.readOnlyBanner, basis: "auto", shrink: 0 },
         { component: this.queuePreview, basis: "auto", shrink: 0 },
+        { component: this.suspendedBanner, basis: "auto", shrink: 0 },
         { component: this.chips, basis: "auto", shrink: 0 },
         { component: new Spacer(1), basis: "auto", shrink: 0 },
         { component: this.editor, basis: "auto", shrink: 0 },
@@ -439,6 +456,17 @@ class TuiApp implements App {
 
   /** Runs before focus forwarding, so Ctrl+C never reaches the Editor. */
   private readonly handleInput: TuiInputListener = (data) => {
+    // `codex.defer-request` works in both directions and must be checked before the modal
+    // branch: with a dialog up it suspends (hide + focus the Editor), with one suspended it
+    // restores it (`keybindings-and-commands.md` §4.1, `interaction-approvals-steer.md` §3).
+    if (matchesKey(data, DEFER_REQUEST_KEY)) {
+      if (this.approvals.toggleDefer() !== "none") {
+        this.requestRender();
+        return { consume: true };
+      }
+      return undefined;
+    }
+
     // Scoped search-result actions fire only while that overlay owns focus. The Editor keeps
     // its global Enter: `codex.search-next-full` is never registered outside this scope.
     if (this.searchResultOverlay !== undefined && this.searchResultOverlay.isFocused()) {
@@ -837,6 +865,9 @@ class TuiApp implements App {
         this.handlePlanUpdated(event);
         return;
       case "approval-request":
+        this.approvals.enqueue(event);
+        return;
+      case "user-request":
         this.approvals.enqueue(event);
         return;
       case "server-request-resolved":

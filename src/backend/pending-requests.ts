@@ -1,8 +1,13 @@
 import type { TimerId } from "../clock.js";
 import type { RequestId } from "../protocol/framing.js";
 import type { ApprovalKind } from "../protocol/server-requests.js";
+import type { UserRequestKind } from "./backend.js";
+import { elicitationDeclineResult, emptyUserInputResult } from "./user-questions.js";
 
 export type { ApprovalKind } from "../protocol/server-requests.js";
+
+/** Every server request kind the serial modal queue renders. */
+export type RequestKind = ApprovalKind | UserRequestKind;
 
 /**
  * `pendingServerRequests` — the single source of truth for every server request still
@@ -16,7 +21,7 @@ export type { ApprovalKind } from "../protocol/server-requests.js";
 
 export interface PendingRequestEntry {
   readonly requestId: RequestId;
-  readonly kind: ApprovalKind;
+  readonly kind: RequestKind;
   readonly threadId: string;
   readonly turnId: string;
   readonly itemId: string;
@@ -26,11 +31,19 @@ export interface PendingRequestEntry {
   presentation?: unknown;
   /** Local timers that the settle path must clear (question wizards, #21). */
   timers?: readonly TimerId[];
+  /** True while the user deferred this request (`codex.defer-request`, ticket #21). */
+  suspended?: boolean;
+  /** Timer budget left when suspended, so a resume continues the original deadline. */
+  remainingTimeoutMs?: number;
+  /** Absolute local deadline (`autoResolutionMs`), cleared when timers are cleared. */
+  deadlineMs?: number;
 }
 
-/** The protocol-defined decline payload for an approval kind. */
-export function declineResultFor(kind: ApprovalKind): unknown {
+/** The protocol-defined negative payload for a request kind (never a JSON-RPC error). */
+export function declineResultFor(kind: RequestKind): unknown {
   if (kind === "permissions") return { permissions: {}, scope: "turn" };
+  if (kind === "question") return emptyUserInputResult();
+  if (kind === "elicitation") return elicitationDeclineResult();
   return { decision: "decline" };
 }
 
@@ -60,6 +73,42 @@ export class PendingRequestStore {
 
   first(): PendingRequestEntry | undefined {
     return this.entries.values().next().value as PendingRequestEntry | undefined;
+  }
+
+  /** The first entry in FIFO order that is not deferred; what may be presented next. */
+  firstActive(): PendingRequestEntry | undefined {
+    for (const entry of this.entries.values()) {
+      if (entry.suspended !== true) return entry;
+    }
+    return undefined;
+  }
+
+  /** The first deferred entry in FIFO order; what `Ctrl+T` restores. */
+  firstSuspended(): PendingRequestEntry | undefined {
+    for (const entry of this.entries.values()) {
+      if (entry.suspended === true) return entry;
+    }
+    return undefined;
+  }
+
+  get suspendedCount(): number {
+    return this.list().filter((entry) => entry.suspended === true).length;
+  }
+
+  /** Marks an entry deferred without touching its queue position; idempotent. */
+  suspend(requestId: RequestId): PendingRequestEntry | undefined {
+    const entry = this.entries.get(String(requestId));
+    if (entry === undefined) return undefined;
+    entry.suspended = true;
+    return entry;
+  }
+
+  /** Clears the deferred flag; idempotent and a no-op for unknown or settled ids. */
+  resume(requestId: RequestId): PendingRequestEntry | undefined {
+    const entry = this.entries.get(String(requestId));
+    if (entry === undefined) return undefined;
+    entry.suspended = false;
+    return entry;
   }
 
   get size(): number {

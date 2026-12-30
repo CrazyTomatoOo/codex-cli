@@ -49,3 +49,36 @@ export function openLocalFile(path: string, options: OpenLocalOptions = {}): boo
     return false;
   }
 }
+/**
+ * Only `http:`/`https:` links are ever handed to the OS launcher: a protocol-supplied
+ * `javascript:`/`file:` URL must never become an external-open argument (ticket #21).
+ */
+export function isSafeHttpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/** Opens a web link with the platform launcher; returns false when it is unsafe. */
+export function openExternalUrl(url: string, options: OpenLocalOptions = {}): boolean {
+  if (!isSafeHttpUrl(url)) return false;
+  const platform = options.platform ?? process.platform;
+  const spawn = options.spawn ?? (nodeSpawn as unknown as SpawnLike);
+
+  const command = platform === "darwin" ? "open" : platform === "linux" ? "xdg-open" : null;
+  if (command === null) return false;
+
+  try {
+    const child = spawn(command, [url], { detached: true, stdio: "ignore" });
+    child.on("error", () => {
+      // A missing launcher must not crash the TUI.
+    });
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}

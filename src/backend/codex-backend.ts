@@ -22,10 +22,12 @@ import type {
   ThreadStartInfo,
   ThreadSwitchOptions,
   TurnTerminalStatus,
+  UserRequestKind,
 } from "./backend.js";
 import { BackendRequestError } from "./backend.js";
 import { parseFileChanges } from "./session-store.js";
 import { buildUserInput } from "./user-input.js";
+import { parseElicitationRequest, parseUserInputRequest } from "./user-questions.js";
 import type { SupervisorExit } from "./process-supervisor.js";
 
 /**
@@ -313,13 +315,56 @@ export class CodexBackend implements BackendClient {
 
   /**
    * Dispatch seam for the non-approval server requests (`item/tool/requestUserInput`, MCP
-   * elicitation, …) that ticket #21 fills. Until then every known request type is declined
-   * with its protocol payload and logged, and an unknown one gets a `null` result — never a
-   * dangling callback, which would wedge the turn.
+   * elicitation, …). Supported payloads become `user-request` events and stay unanswered
+   * until the UI replies; unsupported modes, malformed payloads and unknown methods are
+   * declined with their protocol payload and logged — never a dangling callback, which would
+   * wedge the turn.
    */
-  protected handleNonApprovalServerRequest(request: ServerRequest): unknown {
+  protected handleNonApprovalServerRequest(request: ServerRequest): unknown | Promise<unknown> {
+    const params = asRecord(request.params);
+
+    if (request.method === "item/tool/requestUserInput") {
+      if (params !== undefined && parseUserInputRequest(params) !== undefined) {
+        return this.requestUserRequest(request.id, "question", request.method, params);
+      }
+      this.transport.logLine(`# malformed user input request declined safely: ${request.method}`);
+      return safeDeclineResult(request.method) ?? null;
+    }
+
+    if (request.method === "mcpServer/elicitation/request") {
+      const parsed = params === undefined ? undefined : parseElicitationRequest(params);
+      if (parsed !== undefined && parsed.kind !== "unsupported" && params !== undefined) {
+        return this.requestUserRequest(request.id, "elicitation", request.method, params);
+      }
+      const mode = parsed?.kind === "unsupported" ? parsed.mode : "malformed";
+      this.transport.logLine(`# unsupported or malformed elicitation declined safely: ${mode}`);
+      return safeDeclineResult(request.method) ?? null;
+    }
+
     this.transport.logLine(`# unhandled non-approval server request declined safely: ${request.method}`);
     return safeDeclineResult(request.method) ?? null;
+  }
+
+  /** Registers the deferred reply before emitting: a listener may decline synchronously. */
+  private requestUserRequest(
+    requestId: RequestId,
+    kind: UserRequestKind,
+    method: string,
+    params: Readonly<Record<string, unknown>>,
+  ): Promise<unknown> {
+    return new Promise<unknown>((resolve) => {
+      this.serverRequestReplies.set(String(requestId), resolve);
+      this.emit({
+        type: "user-request",
+        kind,
+        method,
+        requestId,
+        threadId: asString(params.threadId) ?? "",
+        turnId: asString(params.turnId) ?? "",
+        itemId: kind === "question" ? (asString(params.itemId) ?? "") : "",
+        params,
+      });
+    });
   }
 
   private handleInvalidLine(line: string, error: string, count: number): void {

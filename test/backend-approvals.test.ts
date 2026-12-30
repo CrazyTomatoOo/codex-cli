@@ -183,7 +183,7 @@ describe("CodexBackend approval dispatch", () => {
     void backend;
   });
 
-  it("routes non-approval requests through the #21 seam and declines them safely for now", async () => {
+  it("declines a malformed non-approval request through the #21 seam instead of hanging", async () => {
     const { transport } = await openBackend();
 
     transport.server({ method: "item/tool/requestUserInput", id: 10, params: { threadId: THREAD_ID, turnId: "turn-1", itemId: "i", questions: [] } });
