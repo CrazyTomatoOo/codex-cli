@@ -503,6 +503,27 @@ describe("interrupt routing", () => {
     await quit(harness);
   });
 
+  it("treats a whitespace-only draft as text: Esc clears it and never interrupts", async () => {
+    const harness = await makeApp();
+    const { app, backend, terminal } = harness;
+
+    backend.emit({ type: "turn-started", threadId: THREAD.threadId, turnId: "turn-7" });
+    terminal.type("   ");
+    terminal.feed("\x1b");
+    await flush();
+    app.renderNow();
+
+    assert.deepEqual(backend.interrupted, [], "a space-only draft is still a draft (spec §3.2 layer 5)");
+    assert.equal(backend.turns.length, 0);
+
+    // The first Esc consumed the key by clearing the raw draft; the next one reaches layer 6.
+    terminal.feed("\x1b");
+    await flush();
+    assert.deepEqual(backend.interrupted, ["turn-7"], "the next truly empty Esc interrupts");
+
+    await quit(harness);
+  });
+
   it("debounces rapid Esc/Ctrl+C presses into a single turn/interrupt", async () => {
     const harness = await makeApp();
     const { app, backend, clock } = harness;

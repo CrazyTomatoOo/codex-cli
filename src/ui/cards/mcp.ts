@@ -1,4 +1,5 @@
 import { densitySpec } from "../density.js";
+import { interruptLabel, type InterruptReason } from "../interrupt-reason.js";
 import type { Theme } from "../../render/palette.js";
 import { BaseCard, type BaseCardOptions, type FullViewDocument } from "./base-card.js";
 import { splitPlainLines, wrapPlainLines } from "./card-text.js";
@@ -63,6 +64,7 @@ export class McpCard extends BaseCard {
   private errorMessage: string | null;
   private document: FullViewDocument | undefined;
   private interrupted = false;
+  private interruptReason: InterruptReason = "user";
 
   constructor(options: McpCardOptions) {
     super({ ...options, autoOpen: () => false });
@@ -86,9 +88,10 @@ export class McpCard extends BaseCard {
   }
 
   /** Ended by a disconnect: keep the amber/grey interrupted style, not a red failure. */
-  markInterrupted(): void {
-    if (this.interrupted) return;
+  markInterrupted(reason: InterruptReason = "user"): void {
+    if (this.interrupted && this.interruptReason === reason) return;
     this.interrupted = true;
+    this.interruptReason = reason;
     this.contentChanged();
   }
 
@@ -181,7 +184,7 @@ export class McpCard extends BaseCard {
   }
 
   private badge(theme: Theme): string {
-    if (this.interrupted) return theme.muted("◼ 已中断");
+    if (this.interrupted) return theme.muted(`◼ ${interruptLabel(this.interruptReason)}`);
     switch (this.status) {
       case "inProgress":
         return theme.amber("⠋ 运行中");

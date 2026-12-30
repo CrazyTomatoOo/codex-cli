@@ -1046,7 +1046,9 @@ class TuiApp implements App {
       interruptActiveTurn: () => this.interruptActiveTurn(),
       idleCtrlC: () => this.handleIdleCtrlC(),
       isAutocompleteOpen: () => this.editor.isShowingAutocomplete(),
-      editorText: () => this.editor.getExpandedText().trim(),
+      // Raw draft, not trimmed: a whitespace-only Editor still counts as "has text", so Esc
+      // clears it instead of falling through to the interrupt layer (§3.2 layer 5, C2).
+      editorText: () => this.editor.getExpandedText(),
       clearEditorText: () => {
         // Esc with text only clears the text: attachments (Chip bar) stay.
         this.editor.setText("");
@@ -2046,12 +2048,14 @@ class TuiApp implements App {
     }
     const threadId = this.currentThread.threadId;
     if (threadId === "") return;
+    let resumeStatus: string | null = null;
 
     try {
       const info = await context.backend.resumeThread(threadId, {
         modelProvider: this.currentModelProvider(),
       });
       this.adoptThread(info, false);
+      resumeStatus = info.threadStatus ?? null;
     } catch (error) {
       const kind = classifyReconnectFailure(error);
       if (kind === "writer-conflict") {
@@ -2076,17 +2080,20 @@ class TuiApp implements App {
       throw error;
     }
 
-    await this.reconcileAfterReconnect(context.backend, threadId);
+    await this.reconcileAfterReconnect(context.backend, threadId, resumeStatus);
   }
 
   /**
    * Authoritative reconciliation: converge local spinners, reconcile optimistic steer cards,
    * backfill the disconnect window's items and re-claim a still-running Turn (§3.2/§3.3).
    */
-  private async reconcileAfterReconnect(backend: BackendClient, threadId: string): Promise<void> {
-    const read = await backend.request("thread/read", { threadId, includeTurns: false });
-    const threadStatus =
-      asString(asRecord(asRecord(asRecord(read)?.thread)?.status)?.type) ?? null;
+  private async reconcileAfterReconnect(
+    backend: BackendClient,
+    threadId: string,
+    threadStatus: string | null,
+  ): Promise<void> {
+    // `reconnect-and-retry.md` §3.2: the authoritative status rides on the resume reply, so
+    // reconciliation costs one paging RPC and never an extra `thread/read` (C1).
     const page = await backend.request("thread/turns/list", {
       threadId,
       limit: 2,
@@ -2185,9 +2192,9 @@ class TuiApp implements App {
 
   private markItemDisconnectedInterrupted(itemId: string): void {
     this.inProgressItems.delete(itemId);
-    this.agentCards.get(itemId)?.markInterrupted();
-    this.commandCards.get(itemId)?.update({ status: "interrupted" });
-    this.mcpCards.get(itemId)?.markInterrupted();
+    this.agentCards.get(itemId)?.markInterrupted("disconnect");
+    this.commandCards.get(itemId)?.markInterrupted("disconnect");
+    this.mcpCards.get(itemId)?.markInterrupted("disconnect");
   }
 
   /** Adds a server turn the client never knew about (only possible in the disconnect window). */

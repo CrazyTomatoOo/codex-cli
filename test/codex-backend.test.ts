@@ -124,6 +124,8 @@ describe("CodexBackend thread/start", () => {
       approvalPolicy: "on-request",
       sandbox: "read-only",
       historyMode: "paginated",
+      // thread.status.type from the reply (reconnect reconciliation reads it, C1).
+      threadStatus: "idle",
       modelProvider: "openai",
     });
   });

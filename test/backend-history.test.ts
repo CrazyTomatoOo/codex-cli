@@ -64,6 +64,7 @@ describe("CodexBackend history methods", () => {
     assert.equal(info.threadId, THREAD);
     assert.equal(info.historyMode, "paginated");
     assert.equal(info.modelProvider, "openai");
+    assert.equal(info.threadStatus, "idle", "the status rides on the resume reply (C1)");
 
     const starting = backend.startTurn({ text: "continue" });
     assert.equal((transport.lastFrame()?.params as { threadId?: string }).threadId, THREAD);

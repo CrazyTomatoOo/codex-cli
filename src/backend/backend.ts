@@ -22,6 +22,12 @@ export interface ThreadStartInfo {
   /** Formatted sandbox policy, e.g. `read-only` / `workspace-write+net`. */
   readonly sandbox: string | null;
   readonly historyMode: string | null;
+  /**
+   * `thread.status.type` from the `thread/start|resume|fork` reply (`active` / `idle` /
+   * `systemError` / `notLoaded`). Reconnect reconciliation reads it here instead of issuing a
+   * second `thread/read` (`reconnect-and-retry.md` §3.2, C1).
+   */
+  readonly threadStatus?: string | null;
   /** Provider reported by the server; used to retry after `modelProviderMismatch`. */
   readonly modelProvider?: string | null;
 }

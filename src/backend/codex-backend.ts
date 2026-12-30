@@ -730,6 +730,7 @@ export function parseThreadStartResponse(response: unknown, fallbackCwd: string)
     approvalPolicy: formatApprovalPolicy(record.approvalPolicy),
     sandbox: formatSandboxPolicy(record.sandbox),
     historyMode: asString(thread.historyMode) ?? asString(record.historyMode) ?? null,
+    threadStatus: asString(asRecord(thread.status)?.type) ?? null,
     ...providerField(asString(record.modelProvider) ?? asString(thread.modelProvider)),
   };
 }

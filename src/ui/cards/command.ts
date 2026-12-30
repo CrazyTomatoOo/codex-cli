@@ -1,5 +1,7 @@
 import { OutputAccumulator } from "../../backend/output-buffer.js";
 import { densitySpec } from "../density.js";
+import type { InterruptReason } from "../interrupt-reason.js";
+import { interruptLabel } from "../interrupt-reason.js";
 import { BaseCard, type BaseCardOptions, type FullViewDocument } from "./base-card.js";
 import { visualTail } from "./card-text.js";
 import type { Theme } from "../../render/palette.js";
@@ -24,6 +26,7 @@ const SPINNER = "⠋";
 export class CommandCard extends BaseCard {
   private command: string;
   private status: CommandStatus;
+  private interruptReason: InterruptReason = "user";
   private exitCode: number | null;
   private durationMs: number | null;
   private readonly buffer: OutputAccumulator;
@@ -47,6 +50,15 @@ export class CommandCard extends BaseCard {
 
   appendOutput(delta: string): void {
     this.buffer.append(delta);
+  }
+
+  /** Ends a running card (`turn/completed` interrupted, or the disconnect sweep). */
+  markInterrupted(reason: InterruptReason = "user"): void {
+    if (this.status === "interrupted" && this.interruptReason === reason) return;
+    this.status = "interrupted";
+    this.interruptReason = reason;
+    this.kind = this.kindFor(this.status);
+    this.contentChanged();
   }
 
   update(patch: {
@@ -143,7 +155,7 @@ export class CommandCard extends BaseCard {
       case "declined":
         return theme.muted("⊘ declined");
       case "interrupted":
-        return theme.muted("◼ 已中断");
+        return theme.muted(`◼ ${interruptLabel(this.interruptReason)}`);
       case "completed":
       default: {
         const duration = this.durationMs === null ? "完成" : formatDuration(this.durationMs);

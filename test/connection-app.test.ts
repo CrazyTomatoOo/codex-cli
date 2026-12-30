@@ -101,11 +101,15 @@ async function reconnect(harness: Harness): Promise<void> {
   harness.app.renderNow();
 }
 
+/**
+ * The status now rides on the resume reply (`reconnect-and-retry.md` §3.2, C1), so the fake
+ * reports it there and only `thread/turns/list` is scripted.
+ */
 function respondReconcile(
   backend: FakeBackend,
   options: { status?: string; turns?: readonly unknown[] } = {},
 ): void {
-  backend.respond("thread/read", { thread: { id: THREAD.threadId, status: { type: options.status ?? "idle" } } });
+  backend.threadStatus = options.status ?? "idle";
   backend.respond("thread/turns/list", { data: options.turns ?? [], itemsRevision: null, nextCursor: null, backwardsCursor: null });
 }
 
@@ -203,10 +207,42 @@ describe("app reconnect reconciliation", () => {
     await reconnect(harness);
 
     const text = screenText(harness.app);
-    assert.match(text, /（已中断）/, "the unconfirmed spinner is marked interrupted");
+    // reconnect-and-retry.md §3.2: the disconnect state is distinct from a user interrupt.
+    assert.match(text, /已中断（连接断开）/, "the unconfirmed spinner is marked disconnected-interrupted");
     assert.match(text, /late answer/, "the item missed during the disconnect is backfilled");
     assert.match(text, /── 连接曾中断，已自动重连并恢复会话 ──/);
     assert.match(text, /空闲/);
+
+    await quit(harness);
+  });
+
+  it("reconciles from the resume reply without an extra thread/read (C1)", async () => {
+    const harness = await makeApp();
+    harness.backend.emit({ type: "turn-started", threadId: THREAD.threadId, turnId: "turn-9" });
+    harness.backend.emit({
+      type: "item-started",
+      threadId: THREAD.threadId,
+      turnId: "turn-9",
+      item: { kind: "agent-message", id: "a9", text: "" },
+    });
+    harness.app.renderNow();
+    emitReconcile(harness, {
+      status: "active",
+      turns: [
+        {
+          id: "turn-9",
+          status: "inProgress",
+          items: [{ type: "agentMessage", id: "a9", text: "", status: "inProgress" }],
+          error: null,
+        },
+      ],
+    });
+    await reconnect(harness);
+
+    const methods = harness.backend.requests.map((request) => request.method);
+    assert.equal(methods.includes("thread/read"), false, "the resume reply already carried thread.status");
+    assert.equal(methods.filter((method) => method === "thread/turns/list").length, 1);
+    assert.match(screenText(harness.app), /运行中/, "the status from the resume reply re-claimed the Turn");
 
     await quit(harness);
   });
@@ -255,7 +291,7 @@ describe("app reconnect reconciliation", () => {
 
     const matchedClientId = harness.backend.steers[0]?.clientUserMessageId;
     assert.ok(matchedClientId);
-    harness.backend.respond("thread/read", { thread: { id: THREAD.threadId, status: { type: "idle" } } });
+    harness.backend.threadStatus = "idle";
     harness.backend.respond("thread/turns/list", {
       data: [
         {
