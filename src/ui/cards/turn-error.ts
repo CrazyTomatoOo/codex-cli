@@ -63,6 +63,13 @@ export class TurnErrorCard implements Component {
   }
 
   private build(effectiveWidth: number): readonly string[] {
+    // This card owns its frame (no `BaseCard` build), so it owns the narrow-width rule too:
+    // `│ ` + inner + ` │` is `inner + 4` columns, so a framed body needs at least one inner
+    // column (width ≥ 5). Below that the card degrades to the same one-line title `BaseCard`
+    // emits, and never a row wider than the width (`performance-and-windowing.md` §1.1).
+    if (effectiveWidth < 5) {
+      return [this.palette.error(truncateToWidth(`✗ Turn 失败 ${this.options.message}`, effectiveWidth, "", true))];
+    }
     const inner = Math.max(1, effectiveWidth - 4);
     const rows: string[] = [];
 
