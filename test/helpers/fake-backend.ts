@@ -1,3 +1,4 @@
+import type { RequestId } from "../../src/protocol/framing.js";
 import type {
   BackendClient,
   BackendEvent,
@@ -50,6 +51,10 @@ export class FakeBackend implements BackendClient {
   readonly forkCalls: { threadId: string; options: ThreadSwitchOptions | undefined }[] = [];
   /** Recorded requests and scripted responses/errors per method (history + picker tests). */
   readonly requests: { method: string; params: unknown }[] = [];
+  /** Recorded `answerServerRequest` calls (approval replies), in order. */
+  readonly serverRequestAnswers: { requestId: RequestId; result: unknown }[] = [];
+  readonly abandonedServerRequests: RequestId[] = [];
+  readonly logs: string[] = [];
   private readonly responses = new Map<string, unknown[]>();
   private readonly errors = new Map<string, Error[]>();
 
@@ -109,6 +114,18 @@ export class FakeBackend implements BackendClient {
     const response = this.responses.get(method)?.shift();
     if (response !== undefined) return Promise.resolve(response as T);
     return Promise.resolve({} as T);
+  }
+
+  answerServerRequest(requestId: RequestId, result: unknown): void {
+    this.serverRequestAnswers.push({ requestId, result });
+  }
+
+  abandonServerRequest(requestId: RequestId): void {
+    this.abandonedServerRequests.push(requestId);
+  }
+
+  log(message: string): void {
+    this.logs.push(message);
   }
 
   /** Queues one response for the next request to `method`. */
