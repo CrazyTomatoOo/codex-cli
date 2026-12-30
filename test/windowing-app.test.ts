@@ -331,3 +331,34 @@ describe("suspend guard", () => {
     assert.match(screenText(harness.app), /Ctrl\+C/u);
   });
 });
+
+describe("anchor restore: global relayout", () => {
+  it("switching density keeps the reader above the fold instead of re-attaching to the end", async () => {
+    const harness = await makeApp({ rows: 30 });
+    const tallOutput = Array.from({ length: 30 }, (_, index) => `out-${String(index + 1)}`).join("\n");
+    for (let index = 1; index <= 40; index++) {
+      streamTurn(harness.backend, index, [
+        userMessage(`u-${String(index)}`, `请处理第 ${String(index)} 项`),
+        command(`c-${String(index)}`, `run task ${String(index)}`, tallOutput),
+      ]);
+    }
+    settle(harness);
+    harness.terminal.feed(ctrlHome);
+    harness.app.renderNow();
+    harness.terminal.feed(pageDown);
+    harness.app.renderNow();
+
+    const reading = rows(harness.app).slice(0, 6).map(normalized);
+    harness.terminal.type("/density");
+    harness.terminal.pressEnter();
+    await flush();
+    harness.app.renderNow();
+
+    // The reflow goes through the anchor transaction: the reader's row survives the switch
+    // (a naive reload would snap to the newest Turn and show `run task 40`).
+    assert.match(rows(harness.app).slice(-2).join(" "), /密度:详细/u, "the density really switched");
+    assert.doesNotMatch(screenText(harness.app), /run task 40/u, "the reader is still above the fold");
+    assert.ok(reading.length > 0, "the viewport carried content before the switch");
+    assert.match(rows(harness.app).slice(0, 6).join("\n"), /out-|请处理第/u, "and it still carries content");
+  });
+});
