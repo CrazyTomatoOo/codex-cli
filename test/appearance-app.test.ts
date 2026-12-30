@@ -550,7 +550,7 @@ describe("appearance width safety", () => {
     });
     itemStart(harness, turn, { kind: "plan-text", id: "p1", text: "中文计划文本".repeat(20) });
 
-    for (const columns of [80, 64, 50, 40]) {
+    for (const columns of [128, 80, 64, 50, 40]) {
       harness.terminal.resize(columns, 20);
       await slash(harness, `/card-style${columns % 2 === 0 ? " rail" : " framed"}`);
       harness.app.renderNow();

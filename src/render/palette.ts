@@ -162,6 +162,10 @@ export const BUILTIN_PALETTES: Record<BuiltinThemeName, PaletteHex> = {
 
 export const BUILTIN_THEME_NAMES = Object.keys(BUILTIN_PALETTES) as BuiltinThemeName[];
 
+/** Prototype-compatible alias. */
+export const PALETTES = BUILTIN_PALETTES;
+export type ThemePalette = PaletteHex;
+
 export type Style = (text: string) => string;
 export type BackgroundStyle = (text: string) => string;
 

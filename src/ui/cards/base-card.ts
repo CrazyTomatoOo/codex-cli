@@ -237,6 +237,7 @@ export abstract class BaseCard implements Component {
 
   private borderPainter(theme: Theme, selected: boolean): (text: string) => string {
     if (selected) return theme.accent;
+    if ((this.fixedChrome ?? this.context.cardStyle) === "quote") return theme.accentSoft;
     switch (this.kind) {
       case "error":
         return theme.red;

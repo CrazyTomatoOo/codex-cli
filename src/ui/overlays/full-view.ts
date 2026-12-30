@@ -12,11 +12,13 @@ import { formatByteSize } from "../../backend/output-buffer.js";
 import type { Theme } from "../../render/palette.js";
 import type { FullViewDocument } from "../cards/base-card.js";
 
+export type { FullViewDocument } from "../cards/base-card.js";
+
 export interface FullViewOverlayOptions {
   readonly document: FullViewDocument;
   readonly theme: Theme;
   /** Total overlay rows (top border + content + status + bottom border), as opened. */
-  readonly height: number;
+  readonly height?: number;
   readonly requestRender?: () => void;
   readonly onClose?: () => void;
   readonly copyText?: (text: string) => void | Promise<void>;
@@ -58,7 +60,7 @@ export class FullViewOverlay implements Component {
   constructor(options: FullViewOverlayOptions) {
     this.document = options.document;
     this.theme = options.theme;
-    this.height = Math.max(1, Math.floor(options.height));
+    this.height = Math.max(1, Math.floor(options.height ?? 20));
     this.requestRenderCallback = options.requestRender ?? (() => {});
     this.onCloseCallback = options.onClose;
     this.copyCallback = options.copyText ?? defaultCopyText;

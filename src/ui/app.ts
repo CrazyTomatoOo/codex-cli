@@ -309,6 +309,7 @@ class TuiApp implements App {
 
     this.tui.start();
     for (const notice of this.options.startupNotices ?? []) this.tui.flash(notice.text);
+    for (const warning of this.themeManager.warnings) this.tui.flash(warning);
     this.tui.requestRender();
     return this.exitPromise;
   }

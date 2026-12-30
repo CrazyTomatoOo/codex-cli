@@ -72,7 +72,10 @@ export class CommandCard extends BaseCard {
   protected override headerLeft(): string {
     const [first = "", ...rest] = this.command.split(/\r?\n/);
     const extra = rest.filter((line) => line !== "").length;
-    return extra > 0 ? `$ ${first} +${String(extra)} 行` : `$ ${first}`;
+    const prompt = this.context.theme.accent("$");
+    return extra > 0
+      ? `${prompt} ${first} ${this.context.theme.muted(`+${String(extra)} 行`)}`
+      : `${prompt} ${first}`;
   }
 
   protected override headerRight(): string {

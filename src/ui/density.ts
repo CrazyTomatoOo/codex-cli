@@ -72,6 +72,9 @@ export const DENSITY_SPECS: Record<DensityPreset, DensitySpec> = {
   },
 };
 
+/** Alias used by callers that think of the table by this name. */
+export const DENSITY_TABLE = DENSITY_SPECS;
+
 export function isDensityPreset(value: unknown): value is DensityPreset {
   return value === "compact" || value === "standard" || value === "verbose";
 }

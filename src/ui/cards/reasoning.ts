@@ -1,3 +1,4 @@
+import { italic } from "../../render/styles.js";
 import { densitySpec } from "../density.js";
 import { BaseCard, type BaseCardOptions, type FullViewDocument } from "./base-card.js";
 import { firstSentence, wrapPlainLines } from "./card-text.js";
@@ -108,27 +109,31 @@ export class ReasoningCard extends BaseCard {
   }
 
   protected override headerLeft(): string {
-    return `思考过程 · ${String(this.summary.count)} 段`;
+    return this.context.theme.reasoningText(`思考过程 · ${String(this.summary.count)} 段`);
   }
 
   protected override bodyLines(innerWidth: number, expanded: boolean): readonly string[] {
     const density = this.context.density;
     const segments = this.summary.segments();
 
+    const weak = (text: string): string => italic(this.context.theme.reasoningText(text));
+
     if (!expanded) {
-      return segments.length === 0 ? [] : [firstSentence(this.summary.firstText(), densitySpec(density).reasoningCompactChars)];
+      return segments.length === 0
+        ? []
+        : [weak(firstSentence(this.summary.firstText(), densitySpec(density).reasoningCompactChars))];
     }
 
     const rows: string[] = [];
     segments.forEach((segment, index) => {
       if (index > 0) rows.push("");
-      rows.push(...wrapPlainLines(segment.text, innerWidth));
+      rows.push(...wrapPlainLines(segment.text, innerWidth).map(weak));
     });
 
     if (density === "verbose" && this.summary.rawText !== "") {
       if (rows.length > 0) rows.push("");
       rows.push(this.context.theme.muted("原始推理"));
-      rows.push(...wrapPlainLines(this.summary.rawText, innerWidth).slice(0, 200));
+      rows.push(...wrapPlainLines(this.summary.rawText, innerWidth).slice(0, 200).map((line) => italic(this.context.theme.dimText(line))));
     }
     return rows;
   }

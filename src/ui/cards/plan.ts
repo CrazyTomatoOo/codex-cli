@@ -29,7 +29,7 @@ export class PlanCard extends BaseCard {
   private document: FullViewDocument | undefined;
 
   constructor(options: PlanCardOptions) {
-    super({ ...options, autoOpen: () => false });
+    super({ ...options, kind: "purple", autoOpen: () => false });
     this.setPlan({ steps: options.steps ?? [], explanation: options.explanation ?? null }, { initial: true });
   }
 

@@ -83,10 +83,20 @@ export class ThemeManager {
     return createMarkdownThemeFrom(this.themeObject, options);
   }
 
+  /** Alias for callers that prefer a getter. */
+  getTheme(): Theme {
+    return this.themeObject;
+  }
+
   /** Applies a theme and persists the choice at the caller's discretion. */
   setTheme(name: string): ThemeChangeResult {
     this.previewBase = undefined;
     return this.apply(name);
+  }
+
+  /** Alias for `previewTheme` (picker cursor moves). */
+  preview(name: string): ThemeChangeResult {
+    return this.previewTheme(name);
   }
 
   /** Applies a theme temporarily; the first call remembers what to restore on cancel. */
