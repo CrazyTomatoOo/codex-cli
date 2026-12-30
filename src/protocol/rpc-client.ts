@@ -76,6 +76,8 @@ export interface RpcClientOptions {
   onInvalidLine?: (line: string, error: string, count: number) => void;
   /** Called for well-formed JSON that is none of request/response/notification. */
   onProtocolViolation?: (message: string) => void;
+  /** Called exactly once when the connection becomes unusable (never for a no-op close). */
+  onClose?: (reason: Error) => void;
 }
 
 interface PendingRequest {
@@ -170,7 +172,7 @@ export class RpcClient {
    * server would answer `-32600 Not initialized`, and sending would violate the ordering
    * the lifecycle spec freezes.
    */
-  request<T = unknown>(method: string, params?: unknown): Promise<T> {
+  request<T = unknown>(method: string, params?: unknown, options: { timeoutMs?: number } = {}): Promise<T> {
     if (this.currentState === "closed") {
       return Promise.reject(this.closeReason ?? new Error("rpc client is closed"));
     }
@@ -179,7 +181,7 @@ export class RpcClient {
         new Error(`cannot send "${method}" before the initialize handshake completed (rpc client is ${this.currentState})`),
       );
     }
-    const timeoutMs = this.options.requestTimeoutMs ?? 30_000;
+    const timeoutMs = options.timeoutMs ?? this.options.requestTimeoutMs ?? 30_000;
     return this.sendRequest<T>(method, params, {
       timeoutMs,
       timeoutMessage: `request "${method}" timed out after ${timeoutMs}ms`,
@@ -225,6 +227,7 @@ export class RpcClient {
       pending.reject(this.closeReason);
     }
     this.pending.clear();
+    this.options.onClose?.(this.closeReason);
   }
 
   // ── internals ──────────────────────────────────────────────────────────────

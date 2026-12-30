@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 export type QueueState = "running" | "paused";
-export type QueuePauseReason = "interrupted" | "failed" | "send-failed";
+export type QueuePauseReason = "interrupted" | "failed" | "send-failed" | "reconnected";
 
 export interface QueuedInput {
   readonly id: string;

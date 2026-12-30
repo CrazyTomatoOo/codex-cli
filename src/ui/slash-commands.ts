@@ -28,6 +28,8 @@ export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
   { name: "prompt-next", aliases: [], description: "跳到下一条你的消息（OSC 133）" },
   { name: "export", aliases: [], description: "导出 Markdown 会话记录（默认 cwd，未加 --force 不覆盖）" },
   { name: "export-clipboard", aliases: ["copy-session"], description: "把完整会话 Markdown 复制到剪贴板（别名 /copy-session）" },
+  { name: "reconnect", aliases: [], description: "重新连接后台进程（自动重连失败后手动恢复）" },
+  { name: "retry", aliases: [], description: "重试最近一次失败的 Turn" },
 ];
 
 export interface ParsedSlashCommand {

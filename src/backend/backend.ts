@@ -251,6 +251,14 @@ export type BackendEvent =
 
 export type BackendEventListener = (event: BackendEvent) => void;
 
+/** Error a request sees when the connection that would carry it is gone (reconnect spec §1.2). */
+export class ConnectionLostError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ConnectionLostError";
+  }
+}
+
 /**
  * A JSON-RPC error surfaced through the domain seam. `code` is the protocol code
  * (`-32600` for the steer/interrupt fallbacks in `interaction-approvals-steer.md` §4).

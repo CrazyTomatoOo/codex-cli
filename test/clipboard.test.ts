@@ -128,7 +128,9 @@ describe("ClipboardReader text", () => {
 
     const fallback = new ClipboardReader({
       platform: "darwin",
-      native: undefined,
+      // `undefined` means "auto-detect the real clipboard"; `null` disables it, which is the
+      // only way this fallback case is deterministic across machines.
+      native: null,
       runner: async (command) => (command === "pbpaste" ? { code: 0, stdout: Buffer.from("from pbpaste") } : EMPTY_RESULT),
     });
     assert.equal(await fallback.getText(), "from pbpaste");

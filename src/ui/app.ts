@@ -22,15 +22,27 @@ import {
 
 import { clipboardSuccessMessage, writeClipboardText, type ClipboardDeps, type ClipboardResult } from "../clipboard.js";
 
-import type {
-  BackendClient,
-  BackendEvent,
-  SteerTurnInput,
-  StreamItem,
-  ThreadStartInfo,
+import {
+  backendErrorCode,
+  type BackendClient,
+  type BackendEvent,
+  type SteerTurnInput,
+  type StreamItem,
+  type ThreadStartInfo,
 } from "../backend/backend.js";
+import { asArray, asRecord, asString } from "../protocol/parse.js";
 import { HistoryPager, type RestoreOutcome } from "../backend/history-pager.js";
 import { InputQueue, type QueuedInput } from "../backend/input-queue.js";
+import {
+  type ConnectionControl,
+  type ConnectionEvent,
+  type ConnectionStatus,
+  type RestoreContext,
+} from "../backend/connection-manager.js";
+import { mapItem } from "../backend/codex-backend.js";
+import { DesktopNotifier } from "../backend/notifications.js";
+import { planReconciliation } from "../backend/reconciler.js";
+import { latestFailedTurn, retryInputForTurn } from "../backend/retry.js";
 import { isExpectedTurnMismatchError, isNoActiveTurnError, isNotSteerableError } from "../backend/request-errors.js";
 import { parseFileChanges, SessionStore, type SessionItem, type SessionNotice, type SessionTurn } from "../backend/session-store.js";
 import { TurnTracker } from "../backend/turn-tracker.js";
@@ -102,6 +114,8 @@ import { PinStore } from "./pins.js";
 import { RateLimitPoller } from "./rate-limits.js";
 import { ReadOnlyBanner } from "./read-only-banner.js";
 import { SuspendedBanner } from "./suspended-banner.js";
+import { ConnectionBanner, type BannerAction, type ConnectionBannerState } from "./connection-banner.js";
+import { trackTerminalFocus } from "./terminal-focus.js";
 import { findSlashCommand, isQuitCommand, parseSlashCommand } from "./slash-commands.js";
 import { ThemeManager } from "../render/theme-manager.js";
 
@@ -153,6 +167,12 @@ export interface CreateAppOptions {
   forceImageFallback?: boolean;
   /** Opens web links (OSC 8 clicks and MCP URL elicitations); defaults to the OS launcher. */
   openUrl?: (url: string) => void;
+  /** Reconnect state machine (ticket #25); omitted means "always connected". */
+  connection?: ConnectionControl;
+  /** `TERM_PROGRAM`; defaults to the process environment. */
+  termProgram?: string;
+  /** Overrides `tui.toml [notifications] desktop`. */
+  desktopNotifications?: boolean;
 }
 
 export interface AppExit {
@@ -238,6 +258,16 @@ class TuiApp implements App {
   private readonly inProgressItems = new Set<string>();
   private readonly turns = new TurnTracker();
   private readonly pendingSteerCards = new Map<string, UserMessageCard>();
+  /** Steer cards reconciled as never delivered; they stay clickable for `[重新发送]`. */
+  private readonly undeliveredSteerCards = new Map<string, UserMessageCard>();
+  private readonly pendingSteerInputs = new Map<string, { readonly text: string; readonly images: readonly string[] }>();
+  private readonly retriedTurns = new Map<string, string>();
+  private readonly connection: ConnectionControl | undefined;
+  private readonly connectionBanner: ConnectionBanner;
+  private readonly focusTracker: ReturnType<typeof trackTerminalFocus>;
+  private readonly notifier: DesktopNotifier;
+  private unsubscribeConnection: (() => void) | undefined;
+  private snapshotMode = false;
   private currentThread: ThreadStartInfo;
   private historyTimeline: HistoryTimeline | undefined;
   private readOnly = false;
@@ -286,6 +316,19 @@ class TuiApp implements App {
     });
     this.doubleCtrlWindowMs = options.doubleCtrlCWindowMs ?? 2_000;
     this.interruptGate = new InterruptGate(this.clock);
+    this.connection = options.connection;
+    this.focusTracker = trackTerminalFocus(options.terminal);
+    this.notifier = new DesktopNotifier({
+      enabled: options.desktopNotifications ?? this.tuiConfig.notifications?.desktop ?? true,
+      termProgram: options.termProgram ?? process.env.TERM_PROGRAM,
+      write: (data) => {
+        try {
+          this.focusTracker.terminal.write(data);
+        } catch {
+          // Desktop notifications are best effort and must never break the TUI.
+        }
+      },
+    });
 
     const info = options.threadInfo;
     this.currentThread = info;
@@ -294,7 +337,7 @@ class TuiApp implements App {
     this.readOnlyBanner = new ReadOnlyBanner();
 
     this.openUrlHandler = options.openUrl ?? ((url: string) => void openExternalUrl(url));
-    this.tui = new TuiAltScreen(options.terminal, false, undefined, {
+    this.tui = new TuiAltScreen(this.focusTracker.terminal, false, undefined, {
       mouse: true,
       copyOnSelect: true,
       wheelScrollLines: "auto",
@@ -366,6 +409,13 @@ class TuiApp implements App {
         this.sendQueuedNow();
       },
     });
+    this.connectionBanner = new ConnectionBanner({
+      state: () => this.connectionBannerState(),
+      now: () => this.clock.now(),
+      palette: this.palette,
+      requestRender: () => this.requestRender(),
+      onAction: (action) => this.handleBannerAction(action),
+    });
 
     this.footer = new Footer(
       {
@@ -407,6 +457,7 @@ class TuiApp implements App {
         { component: this.readOnlyBanner, basis: "auto", shrink: 0 },
         { component: this.queuePreview, basis: "auto", shrink: 0 },
         { component: this.suspendedBanner, basis: "auto", shrink: 0 },
+        { component: this.connectionBanner, basis: "auto", shrink: 0 },
         { component: this.chips, basis: "auto", shrink: 0 },
         { component: new Spacer(1), basis: "auto", shrink: 0 },
         { component: this.editor, basis: "auto", shrink: 0 },
@@ -429,6 +480,10 @@ class TuiApp implements App {
     this.started = true;
 
     this.unsubscribeBackend = this.options.backend.onEvent((event) => this.handleBackendEvent(event));
+    if (this.connection !== undefined) {
+      this.connection.setRestoreHandler((context) => this.restoreAfterReconnect(context));
+      this.unsubscribeConnection = this.connection.onConnectionEvent((event) => this.handleConnectionEvent(event));
+    }
 
     const title = `codex-tui ${this.options.packageVersion} · ${this.options.cwd}`;
     try {
@@ -657,6 +712,11 @@ class TuiApp implements App {
       return;
     }
 
+    if (this.connection !== undefined && this.connection.connectionState !== "connected") {
+      this.enqueueOfflineDraft(text);
+      return;
+    }
+
     if (this.turns.isRunning) {
       this.steer(text);
       return;
@@ -734,6 +794,14 @@ class TuiApp implements App {
     }
     if (spec.name === "fork") {
       void this.forkCurrentSession();
+      return;
+    }
+    if (spec.name === "reconnect") {
+      this.handleReconnectCommand();
+      return;
+    }
+    if (spec.name === "retry") {
+      this.handleRetryCommand();
     }
   }
 
@@ -866,9 +934,11 @@ class TuiApp implements App {
         return;
       case "approval-request":
         this.approvals.enqueue(event);
+        this.notifyModalArrival("Codex TUI · 审批请求", "Agent 正在等待你的审批");
         return;
       case "user-request":
         this.approvals.enqueue(event);
+        this.notifyModalArrival("Codex TUI · 提问", "Agent 正在等待你的回答");
         return;
       case "server-request-resolved":
         // The server already settled it: local cleanup only, never a duplicate reply.
@@ -913,15 +983,15 @@ class TuiApp implements App {
       if (event.errorDetails?.additionalDetails !== undefined) {
         details.push(`additionalDetails: ${event.errorDetails.additionalDetails}`);
       }
-      this.appendToTimeline(
-        new TurnErrorCard({
-          message: `Turn 失败 · ${event.errorMessage ?? "未知错误"}`,
-          details,
-          palette: this.palette,
-          requestRender: () => this.requestRender(),
-          onRetry: () => this.flash("重试功能将在后续版本提供（ticket #25）"),
-        }),
-      );
+      const card = new TurnErrorCard({
+        message: `Turn 失败 · ${event.errorMessage ?? "未知错误"}`,
+        details,
+        palette: this.palette,
+        requestRender: () => this.requestRender(),
+        onRetry: () => void this.retryFailedTurn(event.turnId, card),
+        onRetriedActivate: () => this.revealRetriedTurn(event.turnId),
+      });
+      this.appendToTimeline(card);
     } else {
       this.inProgressItems.clear();
       if (this.turns.activeTurnId === null) this.stopSpinner();
@@ -1172,6 +1242,393 @@ class TuiApp implements App {
     this.requestShutdown(0, "backend-exited");
   }
 
+  // ── connection / reconnect (#25) ──────────────────────────────────────────
+
+  private connectionConnected(): boolean {
+    return this.connection === undefined || this.connection.connectionState === "connected";
+  }
+
+  private connectionBannerState(): ConnectionBannerState {
+    const status: ConnectionStatus = this.connection?.connectionStatus ?? {
+      state: "connected",
+      epoch: 1,
+      attempt: 0,
+      maxAttempts: 5,
+    };
+    return {
+      state: status.state,
+      attempt: status.attempt,
+      maxAttempts: status.maxAttempts,
+      ...(status.phase === undefined ? {} : { phase: status.phase }),
+      ...(status.retryAtMs === undefined ? {} : { retryAtMs: status.retryAtMs }),
+      ...(this.connection?.logDir === undefined ? {} : { logDir: this.connection.logDir }),
+      snapshot: this.snapshotMode,
+    };
+  }
+
+  private handleBannerAction(action: BannerAction): void {
+    switch (action) {
+      case "retry-now":
+      case "reconnect":
+        this.connection?.reconnectNow();
+        this.flash("正在重新连接…");
+        return;
+      case "stop":
+        this.connection?.stopReconnecting();
+        this.flash("已停止自动重连，可随时手动重连");
+        return;
+      case "new-session":
+        void this.startNewSession();
+        return;
+    }
+  }
+
+  private handleConnectionEvent(event: ConnectionEvent): void {
+    if (this.shuttingDown) return;
+    if (event.type !== "state") return;
+    const { status, previous } = event;
+
+    if (status.state === "reconnecting" && previous !== "reconnecting") {
+      this.closePendingOnDisconnect();
+    }
+    if (status.state === "offline-error" && status.offlineReason === "exhausted") {
+      this.notifyDesktop(
+        "Codex TUI · 连接断开",
+        "后台进程自动重连 5 次均未成功，请在终端中手动重连或检查日志。",
+      );
+    }
+    if (status.state === "connected" && previous === "reconnecting") {
+      // Drafts typed while disconnected are NEVER sent automatically (spec §4.1).
+      if (this.queue.size > 0) this.queue.pause("reconnected");
+      this.flash(
+        this.queue.size > 0
+          ? `连接已恢复 · ${String(this.queue.size)} 条消息待发送，需确认发送`
+          : "连接已恢复",
+      );
+    }
+    this.requestRender();
+  }
+
+  /** Enters `reconnecting`: close every modal locally, count them, explain in the timeline. */
+  private closePendingOnDisconnect(): void {
+    const closed = this.approvals.clear({ localOnly: true });
+    if (closed > 0) {
+      this.flash(`已关闭 ${String(closed)} 个未完成的审批/提问请求`);
+      this.appendNotice(
+        `⚠ 连接断开：${String(closed)} 个未完成的审批/提问已关闭，重连后由 Agent 按需重新发起`,
+        dim,
+      );
+    }
+    this.requestRender();
+  }
+
+  /** Disconnect drafts: the Editor and attachments stay usable, Enter only enqueues. */
+  private enqueueOfflineDraft(text: string): void {
+    const images = this.attachments.paths();
+    this.queue.enqueue({ text, images });
+    this.attachments.clear();
+    this.requestRender();
+    this.flash(`已加入待发队列（${String(this.queue.size)} 条），连接恢复后需确认发送`);
+  }
+
+  private handleReconnectCommand(): void {
+    if (this.connection === undefined) {
+      this.flash("当前连接正常");
+      return;
+    }
+    if (this.connection.connectionState === "connected") {
+      this.flash("当前连接正常");
+      return;
+    }
+    this.connection.reconnectNow();
+    this.flash("正在重新连接…");
+  }
+
+  private notifyModalArrival(title: string, body: string): void {
+    if (this.approvals.activeDialog === undefined) return;
+    if (!this.focusTracker.supported || this.focusTracker.focused !== false) return;
+    this.notifyDesktop(title, body);
+  }
+
+  private notifyDesktop(title: string, body: string): void {
+    this.notifier.notify(title, body);
+  }
+
+  /**
+   * The restore half of a reconnect attempt (`reconnect-and-retry.md` §3). Throwing counts the
+   * attempt as failed; thread-gone and writer-conflict are connection-level successes handled
+   * locally (read-only snapshot / the existing fork-read-only-cancel triage).
+   */
+  private async restoreAfterReconnect(context: RestoreContext): Promise<void> {
+    this.snapshotMode = false;
+    this.turns.clearActive();
+    this.stopSpinner();
+    this.updateFooter({ activity: "idle", transient: null });
+    // A read-only session stays read-only: only the paging refresh, never `thread/resume`.
+    if (this.readOnly) {
+      this.requestRender();
+      return;
+    }
+    const threadId = this.currentThread.threadId;
+    if (threadId === "") return;
+
+    try {
+      const info = await context.backend.resumeThread(threadId, {
+        modelProvider: this.currentModelProvider(),
+      });
+      this.adoptThread(info, false);
+    } catch (error) {
+      const kind = classifyReconnectFailure(error);
+      if (kind === "writer-conflict") {
+        this.showConflictDialog("active-writer", threadId, messageOf(error));
+        return;
+      }
+      if (kind === "provider-mismatch") {
+        this.showConflictDialog("provider-mismatch", threadId, messageOf(error));
+        return;
+      }
+      if (kind === "thread-gone") {
+        // Keep the local timeline as a scrollable/copyable read-only snapshot.
+        this.snapshotMode = true;
+        this.flash("原会话已不可恢复，本地记录保留为只读快照");
+        this.appendNotice(
+          "⚠ 原会话已不可恢复，当前时间线保留为只读快照 · 可点击「开启新会话」重新开始",
+          this.palette.warn,
+        );
+        this.requestRender();
+        return;
+      }
+      throw error;
+    }
+
+    await this.reconcileAfterReconnect(context.backend, threadId);
+  }
+
+  /**
+   * Authoritative reconciliation: converge local spinners, reconcile optimistic steer cards,
+   * backfill the disconnect window's items and re-claim a still-running Turn (§3.2/§3.3).
+   */
+  private async reconcileAfterReconnect(backend: BackendClient, threadId: string): Promise<void> {
+    const read = await backend.request("thread/read", { threadId, includeTurns: false });
+    const threadStatus =
+      asString(asRecord(asRecord(asRecord(read)?.thread)?.status)?.type) ?? null;
+    const page = await backend.request("thread/turns/list", {
+      threadId,
+      limit: 2,
+      sortDirection: "desc",
+      itemsView: "full",
+    });
+    const serverTurns = asArray(asRecord(page)?.data) ?? [];
+
+    const plan = planReconciliation({
+      localTurns: this.session.turns.map((turn) => ({
+        id: turn.id,
+        items: turn.items.map((item) => ({
+          id: item.id,
+          inProgress: this.isLocalItemInProgress(item),
+        })),
+      })),
+      serverTurns,
+      threadStatus,
+      // Only cards still showing `发送中`: a confirmed steer is waiting for its server echo,
+      // not for re-confirmation.
+      pendingSteerClientIds: [...this.pendingSteerCards.entries()]
+        .filter(([, card]) => card.isSending)
+        .map(([clientId]) => clientId),
+    });
+
+    // 1. Steer cards first: a promoted card claims the server item id, so the backfill below
+    //    cannot append a duplicate user message for it.
+    for (const match of plan.steerMatched) {
+      const card = this.pendingSteerCards.get(match.clientId);
+      if (card === undefined) continue;
+      card.markSent();
+      this.userItems.add(match.itemId);
+      this.userMessageCards.set(match.itemId, card);
+      this.pendingSteerCards.delete(match.clientId);
+      this.pendingSteerInputs.delete(match.clientId);
+    }
+    for (const clientId of plan.steerMissing) {
+      const card = this.pendingSteerCards.get(clientId);
+      if (card === undefined || !card.isSending) continue;
+      card.markUndelivered();
+      this.pendingSteerCards.delete(clientId);
+      this.undeliveredSteerCards.set(clientId, card);
+    }
+
+    // 2. Converge every spinner the server did not confirm as `inProgress`.
+    for (const itemId of plan.interruptedItemIds) this.markItemDisconnectedInterrupted(itemId);
+
+    // 3. Backfill the disconnect window in original order (no duplicates, no reordering).
+    for (const rawTurn of [...serverTurns].reverse()) {
+      this.ensureSessionTurn(threadId, rawTurn);
+    }
+    for (const entry of plan.backfill) {
+      for (const rawItem of entry.items) {
+        try {
+          this.session.applyNotification("item/completed", { threadId, turnId: entry.turnId, item: rawItem });
+        } catch {
+          // A malformed item must not fail the whole reconnection attempt.
+          this.options.backend.log(`# reconnect: skipped malformed backfill item in ${entry.turnId}`);
+        }
+        const streamItem = mapItem(rawItem);
+        if (streamItem !== undefined) {
+          this.handleItemStarted(streamItem);
+          this.handleItemCompleted(streamItem);
+        }
+      }
+    }
+    for (const rawTurn of serverTurns) {
+      const turn = asRecord(rawTurn);
+      const turnId = asString(turn?.id);
+      if (turnId === undefined || asString(turn?.status) === "inProgress") continue;
+      if (this.session.getTurn(turnId) === undefined) continue;
+      this.session.applyNotification("turn/completed", { threadId, turn });
+    }
+
+    // 4. Re-claim an actually running Turn, or close it out with the dim divider.
+    if (plan.activeTurnId !== null) {
+      this.turns.noteStarted(plan.activeTurnId);
+      this.startSpinner();
+      this.updateFooter({ activity: "running", transient: null });
+    } else {
+      this.turns.clearActive();
+      this.stopSpinner();
+      this.updateFooter({ activity: "idle", transient: null });
+      this.appendNotice("── 连接曾中断，已自动重连并恢复会话 ──", dim);
+    }
+    this.requestRender();
+  }
+
+  private isLocalItemInProgress(item: SessionItem): boolean {
+    if (item.kind === "agentMessage") return this.inProgressItems.has(item.id);
+    if (item.kind === "commandExecution" || item.kind === "fileChange" || item.kind === "mcpToolCall") {
+      return item.status === "inProgress";
+    }
+    return false;
+  }
+
+  private markItemDisconnectedInterrupted(itemId: string): void {
+    this.inProgressItems.delete(itemId);
+    this.agentCards.get(itemId)?.markInterrupted();
+    this.commandCards.get(itemId)?.update({ status: "interrupted" });
+    this.mcpCards.get(itemId)?.markInterrupted();
+  }
+
+  /** Adds a server turn the client never knew about (only possible in the disconnect window). */
+  private ensureSessionTurn(threadId: string, rawTurn: unknown): void {
+    const turn = asRecord(rawTurn);
+    const turnId = asString(turn?.id);
+    if (turnId === undefined || this.session.getTurn(turnId) !== undefined) return;
+    this.session.applyNotification("turn/started", {
+      threadId,
+      turn: {
+        id: turnId,
+        status: "inProgress",
+        items: [],
+        error: null,
+        startedAt: turn?.startedAt ?? null,
+        completedAt: null,
+      },
+    });
+  }
+
+  /** `[重试]` / `/retry`: one new `turn/start`, original input, new client message id. */
+  private async retryFailedTurn(turnId: string, card?: TurnErrorCard): Promise<void> {
+    if (this.readOnly) {
+      this.flash("只读模式不可发送消息（可输入 /resume 切换或 /fork 分叉）");
+      return;
+    }
+    if (!this.connectionConnected()) {
+      this.flash("连接断开中，请等待重连成功后再重试");
+      return;
+    }
+    if (this.turns.isRunning || this.turns.isStarting) {
+      this.flash("当前有 Turn 正在运行，请先中断或等待完成");
+      return;
+    }
+    const input = retryInputForTurn(this.session.turns, turnId, { requireFailed: true });
+    if (input === undefined) {
+      this.flash("该失败 Turn 没有可重试的输入");
+      return;
+    }
+    await this.startTurn(input.text, {
+      images: input.images,
+      clientUserMessageId: randomUUID(),
+      onStarted: (newTurnId) => {
+        this.retriedTurns.set(turnId, newTurnId);
+        card?.markRetried();
+        this.flash("已重试，新的 Turn 已追加到时间线末尾");
+      },
+    });
+  }
+
+  private handleRetryCommand(): void {
+    const target = latestFailedTurn(this.session.turns);
+    if (target === undefined) {
+      this.flash("没有可重试的失败 Turn");
+      return;
+    }
+    void this.retryFailedTurn(target.id);
+  }
+
+  /** Second click on a locked `已重试 →` card: locate the Turn instead of resending. */
+  private revealRetriedTurn(originalTurnId: string): void {
+    const newTurnId = this.retriedTurns.get(originalTurnId);
+    if (newTurnId === undefined) return;
+    const turn = this.session.getTurn(newTurnId);
+    const firstItem = turn?.items[0];
+    if (firstItem === undefined || !this.revealItem(firstItem.id)) {
+      this.scroll.scrollToEnd();
+      this.flash("已定位到重试产生的 Turn");
+      return;
+    }
+    this.flash("已定位到重试产生的 Turn");
+  }
+
+  /** `[重新发送]` on an undelivered steer card: normal steer-or-start semantics, then gone. */
+  private resendUndeliveredSteer(clientId: string): void {
+    const input = this.pendingSteerInputs.get(clientId);
+    const card = this.pendingSteerCards.get(clientId) ?? this.undeliveredSteerCards.get(clientId);
+    if (input === undefined || card === undefined) return;
+    if (this.readOnly) {
+      this.flash("只读模式不可发送消息");
+      return;
+    }
+    if (!this.connectionConnected()) {
+      this.flash("连接断开中，请等待重连成功后再发送");
+      return;
+    }
+    this.pendingSteerCards.delete(clientId);
+    this.undeliveredSteerCards.delete(clientId);
+    this.pendingSteerInputs.delete(clientId);
+    this.removeTimelineItem(card);
+
+    const expectedTurnId = this.turns.activeTurnId;
+    if (expectedTurnId === null) {
+      void this.startTurn(input.text, { images: input.images, clientUserMessageId: randomUUID() });
+      return;
+    }
+
+    const nextClientId = randomUUID();
+    const nextCard = new UserMessageCard(input.text, {
+      roleLabel: "你",
+      palette: this.palette,
+      steer: true,
+      sending: true,
+      onResend: () => this.resendUndeliveredSteer(nextClientId),
+    });
+    this.pendingSteerCards.set(nextClientId, nextCard);
+    this.pendingSteerInputs.set(nextClientId, input);
+    this.appendToTimeline(nextCard);
+    void this.sendSteer(
+      { expectedTurnId, clientUserMessageId: nextClientId, input: buildUserInput(input.text, input.images) },
+      nextCard,
+      input.text,
+      true,
+    );
+  }
+
   // ── timeline ──────────────────────────────────────────────────────────────
 
   private ensureAgentCard(itemId: string): AssistantMarkdownCard {
@@ -1264,12 +1721,14 @@ class TuiApp implements App {
       clientUserMessageId?: string;
       card?: UserMessageCard;
       queueItem?: QueuedInput;
+      /** Called once the new Turn is accepted (used to lock a retry button). */
+      onStarted?: (turnId: string) => void;
       /** Queue items already carry their own attachment paths. */
       images?: readonly string[];
       /** Chip attachments of this message: removed only after the backend confirms the send. */
       attachments?: readonly ImageAttachment[];
     } = {},
-  ): Promise<void> {
+  ): Promise<boolean> {
     const images = options.images ?? options.attachments?.map((attachment) => attachment.path) ?? [];
     this.turns.beginStart();
     this.updateFooter({ activity: "running", transient: null });
@@ -1283,9 +1742,11 @@ class TuiApp implements App {
       });
       this.turns.endStart();
       this.noteTurnStarted(turnId);
+      options.onStarted?.(turnId);
       options.card?.markSent();
       this.clearSentAttachments(options.attachments);
       this.scroll.scrollToEnd();
+      return true;
     } catch (error) {
       this.turns.endStart();
       this.stopSpinner();
@@ -1299,10 +1760,11 @@ class TuiApp implements App {
         this.queue.pause("send-failed");
         this.requestRender();
         this.flash(`待发消息发送失败：${messageOf(error)}`);
-        return;
+        return false;
       }
       this.restoreDraft(text);
       this.appendNotice(`✗ 发送失败：${messageOf(error)}`, this.palette.error);
+      return false;
     }
   }
 
@@ -1333,8 +1795,10 @@ class TuiApp implements App {
       palette: this.palette,
       steer: true,
       sending: true,
+      onResend: () => this.resendUndeliveredSteer(clientUserMessageId),
     });
     this.pendingSteerCards.set(clientUserMessageId, card);
+    this.pendingSteerInputs.set(clientUserMessageId, { text, images });
     this.appendToTimeline(card);
 
     void this.sendSteer(
@@ -1357,6 +1821,7 @@ class TuiApp implements App {
     try {
       await this.options.backend.steerTurn(params);
       card.markSent();
+      this.pendingSteerInputs.delete(params.clientUserMessageId);
       this.clearSentAttachments(attachments);
       this.requestRender();
     } catch (error) {
@@ -1367,6 +1832,7 @@ class TuiApp implements App {
       }
       if (isNotSteerableError(error)) {
         this.pendingSteerCards.delete(params.clientUserMessageId);
+        this.pendingSteerInputs.delete(params.clientUserMessageId);
         this.removeTimelineItem(card);
         this.queue.enqueue({ text, images: attachments.map((attachment) => attachment.path) });
         this.clearSentAttachments(attachments);
@@ -1377,6 +1843,7 @@ class TuiApp implements App {
       if (isNoActiveTurnError(error)) {
         if (this.turns.isStarting) {
           this.pendingSteerCards.delete(params.clientUserMessageId);
+          this.pendingSteerInputs.delete(params.clientUserMessageId);
           this.removeTimelineItem(card);
           this.queue.enqueue({ text, images: attachments.map((attachment) => attachment.path) });
           this.clearSentAttachments(attachments);
@@ -1389,6 +1856,7 @@ class TuiApp implements App {
         return;
       }
       this.pendingSteerCards.delete(params.clientUserMessageId);
+      this.pendingSteerInputs.delete(params.clientUserMessageId);
       this.removeTimelineItem(card);
       this.restoreDraft(text);
       this.flash(`插话失败：${messageOf(error)}`);
@@ -1404,6 +1872,10 @@ class TuiApp implements App {
 
   /** Sends the queue head now (manual resume from the paused preview). */
   private sendQueuedNow(): void {
+    if (!this.connectionConnected()) {
+      this.flash("连接断开中，待发消息会在重连成功后等待你确认发送");
+      return;
+    }
     if (this.turns.isRunning || this.turns.isStarting) {
       this.flash("当前 Turn 运行中，结束或中断后再发送待发消息");
       return;
@@ -1412,6 +1884,7 @@ class TuiApp implements App {
   }
 
   private sendNextQueued(): void {
+    if (!this.connectionConnected()) return;
     if (this.readOnly) {
       this.flash("只读模式不可发送待发消息（可输入 /resume 切换或 /fork 分叉）");
       return;
@@ -1734,6 +2207,9 @@ class TuiApp implements App {
     this.agentCards.clear();
     this.inProgressItems.clear();
     this.pendingSteerCards.clear();
+    this.undeliveredSteerCards.clear();
+    this.pendingSteerInputs.clear();
+    this.retriedTurns.clear();
     this.queue.clear();
     this.structuredCards.clear();
     this.commandCards.clear();
@@ -1749,6 +2225,7 @@ class TuiApp implements App {
     this.turns.reset();
     this.stopSpinner();
     this.transient = null;
+    this.snapshotMode = false;
     this.footer.update({ plan: null, contextUsage: null });
     this.requestRender();
   }
@@ -2499,6 +2976,10 @@ class TuiApp implements App {
           this.unsubscribeBackend();
           this.unsubscribeBackend = undefined;
         }
+        if (this.unsubscribeConnection) {
+          this.unsubscribeConnection();
+          this.unsubscribeConnection = undefined;
+        }
         this.resolveExit({ code, reason });
       }
     })();
@@ -2581,4 +3062,26 @@ function buildEditorTheme(palette: Palette): EditorTheme {
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Post-reconnect `thread/resume` failure classes. Only `other` fails the reconnection attempt;
+ * thread-gone and writer-conflict are handled locally per `reconnect-and-retry.md` §3.1.
+ */
+function classifyReconnectFailure(
+  error: unknown,
+): "writer-conflict" | "provider-mismatch" | "thread-gone" | "other" {
+  const rawCode = (error as { readonly code?: unknown }).code;
+  const code = backendErrorCode(error) ?? (typeof rawCode === "number" ? rawCode : undefined);
+  const message = messageOf(error);
+  const data = (error as { readonly data?: unknown }).data;
+  if (code === -32600 && /already has an active writer/i.test(message)) return "writer-conflict";
+  if (asRecord(data)?.type === "modelProviderMismatch") return "provider-mismatch";
+  if (
+    (code === -32600 || code === -32601) &&
+    /no rollout found|thread not found|thread not loaded|not supported yet/i.test(message)
+  ) {
+    return "thread-gone";
+  }
+  return "other";
 }

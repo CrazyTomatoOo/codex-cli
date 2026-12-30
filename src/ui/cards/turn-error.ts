@@ -19,6 +19,8 @@ export interface TurnErrorCardOptions {
    * renders the affordance and this explicit extension point.
    */
   readonly onRetry?: () => void;
+  /** A second click after the retry succeeded: locate the new Turn instead of resending. */
+  readonly onRetriedActivate?: () => void;
 }
 
 /**
@@ -29,11 +31,23 @@ export class TurnErrorCard implements Component {
   private readonly options: TurnErrorCardOptions;
   private readonly palette: Palette;
   private expanded = false;
+  private retried = false;
   private retryRegion: { start: number; end: number } | undefined;
 
   constructor(options: TurnErrorCardOptions) {
     this.options = options;
     this.palette = options.palette ?? defaultPalette;
+  }
+
+  /** Locks the button to `已重试 →` after the new `turn/start` was accepted. */
+  markRetried(): void {
+    if (this.retried) return;
+    this.retried = true;
+    this.options.requestRender();
+  }
+
+  get wasRetried(): boolean {
+    return this.retried;
   }
 
   render(width: number): readonly string[] {
@@ -42,12 +56,12 @@ export class TurnErrorCard implements Component {
     const rows: string[] = [];
 
     const headLabel = "╭─ ✗ Turn 失败 ";
-    const retryLabel = " [重试] ";
+    const retryLabel = this.retried ? " [已重试 →] " : " [重试] ";
     const fill = Math.max(0, effectiveWidth - visibleWidth(headLabel) - visibleWidth(retryLabel) - 1);
     const top = `${headLabel}${"─".repeat(fill)}${retryLabel}╮`;
     this.retryRegion = {
       start: visibleWidth(headLabel) + fill + 1,
-      end: visibleWidth(headLabel) + fill + visibleWidth("[重试]"),
+      end: visibleWidth(headLabel) + fill + visibleWidth(this.retried ? "[已重试 →]" : "[重试]"),
     };
     rows.push(this.palette.error(truncateToWidth(top, effectiveWidth, "", true)));
 
@@ -74,7 +88,8 @@ export class TurnErrorCard implements Component {
     if (event.type !== "click") return undefined;
 
     if (event.y === 0 && this.retryRegion !== undefined && event.x >= this.retryRegion.start && event.x <= this.retryRegion.end) {
-      this.options.onRetry?.();
+      if (this.retried) this.options.onRetriedActivate?.();
+      else this.options.onRetry?.();
       return { handled: true };
     }
 

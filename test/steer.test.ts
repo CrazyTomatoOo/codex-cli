@@ -633,7 +633,11 @@ describe("turn terminal states and notices", () => {
     clickAt(harness, retry.column, retry.row);
     await flush();
     app.renderNow();
-    assert.match(screenText(app), /重试功能将在后续版本提供/, "the retry slot is wired to a documented placeholder");
+    assert.match(
+      screenText(app),
+      /该失败 Turn 没有可重试的输入/,
+      "retry without a replayable user message explains why instead of sending an empty turn",
+    );
 
     await quit(harness);
   });

@@ -102,6 +102,18 @@ export class QueuePreviewBar implements Component {
     const excerpt = first === undefined ? "" : excerptOf(first.text);
 
     if (queue.state === "paused") {
+      if (queue.pauseReason === "reconnected") {
+        return [
+          {
+            text: `连接已恢复 · ${queue.size} 条消息待发送`,
+            style: (text) => this.palette.warn(text),
+          },
+          { text: "  ", style: plain },
+          { text: "[发送]", style: (text) => this.palette.accent(text), action: "send" },
+          { text: " ", style: plain },
+          { text: "[清空]", style: (text) => this.palette.accent(text), action: "clear" },
+        ];
+      }
       const reason =
         queue.pauseReason === "failed"
           ? "上次 Turn 失败"

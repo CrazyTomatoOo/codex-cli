@@ -15,18 +15,33 @@ export class FakeTransport implements BackendTransport {
   readonly logPath = "/tmp/fake-codex/app-server-fake.log";
 
   stopCalls = 0;
+  killCalls = 0;
   stopResult: unknown = { escalation: "stdin-eof", code: 0, signal: null, elapsedMs: 0 };
   stderr = "";
+  /** Optional scripted responder, invoked with every outbound frame (tests, fake app-server). */
+  writeHandler: ((line: string, transport: FakeTransport) => void) | undefined;
 
   private readonly exitListeners = new Set<(exit: SupervisorExit) => void>();
+  private readonly writeErrorListeners = new Set<(error: Error) => void>();
 
   write(line: string): void {
     this.writes.push(line);
+    this.writeHandler?.(line, this);
   }
 
   stop(): Promise<unknown> {
     this.stopCalls += 1;
     return Promise.resolve(this.stopResult);
+  }
+
+  /** Immediate process-group kill used by the reconnect cleanup (spec §2). */
+  kill(): void {
+    this.killCalls += 1;
+  }
+
+  onWriteError(listener: (error: Error) => void): () => void {
+    this.writeErrorListeners.add(listener);
+    return () => this.writeErrorListeners.delete(listener);
   }
 
   onExit(listener: (exit: SupervisorExit) => void): () => void {
@@ -54,6 +69,21 @@ export class FakeTransport implements BackendTransport {
 
   emitExit(exit: SupervisorExit): void {
     for (const listener of [...this.exitListeners]) listener(exit);
+  }
+
+  /** Simulates an asynchronous stdin write failure (`EPIPE`). */
+  emitWriteError(error: Error): void {
+    for (const listener of [...this.writeErrorListeners]) listener(error);
+  }
+
+  /** Simulates the child closing its stdout (`end`). */
+  emitStdoutEnd(): void {
+    this.stdout.end();
+  }
+
+  /** Simulates a stdout stream error. */
+  emitStdoutError(error: Error): void {
+    this.stdout.emit("error", error);
   }
 
   frames(): Record<string, unknown>[] {

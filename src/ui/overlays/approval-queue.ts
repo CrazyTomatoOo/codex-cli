@@ -165,12 +165,14 @@ export class ApprovalQueue {
   }
 
   /** External cleanup (shutdown/disconnect). `localOnly` writes no replies. */
-  clear(options: { localOnly?: boolean } = {}): void {
+  clear(options: { localOnly?: boolean } = {}): number {
+    let settled = 0;
     for (const entry of this.store.list()) {
-      this.settleServerRequest(entry.requestId, options);
+      if (this.settleServerRequest(entry.requestId, options)) settled += 1;
     }
     this.interrupting = false;
     if (this.active === undefined) this.options.host.setFocus(this.options.editor);
+    return settled;
   }
 
   /**

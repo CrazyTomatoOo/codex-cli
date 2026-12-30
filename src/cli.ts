@@ -15,7 +15,7 @@ import { pathToFileURL } from "node:url";
 import { ProcessTerminal, type Terminal } from "@earendil-works/pi-tui";
 
 import type { BackendClient, ThreadStartInfo } from "./backend/backend.js";
-import { CodexBackend } from "./backend/codex-backend.js";
+import { ConnectionManager, type ConnectionControl } from "./backend/connection-manager.js";
 import { AppServerSupervisor } from "./backend/process-supervisor.js";
 import { type CodexVersionProbe, evaluateCodexVersion, probeCodexVersion } from "./backend/version-gate.js";
 import { type Clock, systemClock } from "./clock.js";
@@ -181,6 +181,8 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<nu
     tuiConfig: loadedConfig.config,
     configHome,
     codexVersion: gate.version ?? null,
+    ...(isConnectionControl(backend) ? { connection: backend } : {}),
+    termProgram: env.TERM_PROGRAM,
   });
 
   const exit = await app.start();
@@ -189,25 +191,29 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<nu
 
 /** Default backend: one supervised child in its own process group, one RPC connection. */
 async function openRealBackend(options: OpenBackendOptions): Promise<BackendClient> {
-  const supervisor = await AppServerSupervisor.spawn({
-    codexBin: options.codexBin,
-    cwd: options.cwd,
-    logsDir: join(options.configHome, "tui-logs"),
-    env: options.env,
+  const logsDir = join(options.configHome, "tui-logs");
+  return ConnectionManager.open({
     clock: options.clock,
-  });
-
-  try {
-    return await CodexBackend.open({
-      transport: supervisor,
+    logDir: logsDir,
+    transportFactory: async () =>
+      AppServerSupervisor.spawn({
+        codexBin: options.codexBin,
+        cwd: options.cwd,
+        logsDir,
+        env: options.env,
+        clock: options.clock,
+      }),
+    backendOptions: {
       cwd: options.cwd,
       clientInfo: { name: CLIENT_NAME, version: options.packageVersion },
       clock: options.clock,
-    });
-  } catch (error) {
-    await supervisor.stop().catch(() => undefined);
-    throw error;
-  }
+    },
+  });
+}
+
+function isConnectionControl(value: BackendClient): value is BackendClient & ConnectionControl {
+  const candidate = value as Partial<ConnectionControl>;
+  return typeof candidate.onConnectionEvent === "function" && typeof candidate.reconnectNow === "function";
 }
 
 /** Real entry point for the npm bin. */
