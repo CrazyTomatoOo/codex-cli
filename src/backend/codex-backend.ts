@@ -2,7 +2,7 @@ import type { Readable } from "node:stream";
 
 import { type Clock } from "../clock.js";
 import { RpcClient, RpcError, type InitializeResult, type ServerNotification } from "../protocol/rpc-client.js";
-import { asArray, asRecord, asString, childRecord } from "../protocol/parse.js";
+import { asArray, asNumber, asRecord, asString, childRecord } from "../protocol/parse.js";
 import type { v2 } from "../protocol/generated/index.js";
 import type {
   BackendClient,
@@ -12,6 +12,7 @@ import type {
   SteerTurnInput,
   StreamItem,
   ThreadStartInfo,
+  ThreadSwitchOptions,
   TurnTerminalStatus,
 } from "./backend.js";
 import { BackendRequestError } from "./backend.js";
@@ -129,6 +130,34 @@ export class CodexBackend implements BackendClient {
       ephemeral: false,
     };
     const response = await this.rpc.request("thread/start", params);
+    const info = parseThreadStartResponse(response, this.cwd);
+    this.threadId = info.threadId;
+    return info;
+  }
+
+  async resumeThread(threadId: string, options: ThreadSwitchOptions = {}): Promise<ThreadStartInfo> {
+    const params: v2.ThreadResumeParams = {
+      threadId,
+      excludeTurns: true,
+      ...(options.modelProvider === undefined || options.modelProvider === null
+        ? {}
+        : { modelProvider: options.modelProvider }),
+    };
+    const response = await this.rpc.request("thread/resume", params);
+    const info = parseThreadStartResponse(response, this.cwd);
+    this.threadId = info.threadId;
+    return info;
+  }
+
+  async forkThread(threadId: string, options: ThreadSwitchOptions = {}): Promise<ThreadStartInfo> {
+    const params: v2.ThreadForkParams = {
+      threadId,
+      excludeTurns: true,
+      ...(options.modelProvider === undefined || options.modelProvider === null
+        ? {}
+        : { modelProvider: options.modelProvider }),
+    };
+    const response = await this.rpc.request("thread/fork", params);
     const info = parseThreadStartResponse(response, this.cwd);
     this.threadId = info.threadId;
     return info;
@@ -281,6 +310,61 @@ export class CodexBackend implements BackendClient {
         this.emit({ type: "agent-message-delta", threadId, turnId, itemId, delta });
         return;
       }
+      case "item/reasoning/summaryPartAdded": {
+        const itemId = asString(params.itemId);
+        const turnId = asString(params.turnId);
+        const summaryIndex = asNumber(params.summaryIndex);
+        if (itemId === undefined || turnId === undefined || summaryIndex === undefined) return;
+        this.emit({ type: "reasoning-summary-part-added", threadId, turnId, itemId, summaryIndex });
+        return;
+      }
+      case "item/reasoning/summaryTextDelta": {
+        const itemId = asString(params.itemId);
+        const turnId = asString(params.turnId);
+        const delta = asString(params.delta);
+        const summaryIndex = asNumber(params.summaryIndex);
+        if (itemId === undefined || turnId === undefined || delta === undefined || summaryIndex === undefined) return;
+        this.emit({ type: "reasoning-summary-delta", threadId, turnId, itemId, summaryIndex, delta });
+        return;
+      }
+      case "item/reasoning/textDelta": {
+        const itemId = asString(params.itemId);
+        const turnId = asString(params.turnId);
+        const delta = asString(params.delta);
+        const contentIndex = asNumber(params.contentIndex);
+        if (itemId === undefined || turnId === undefined || delta === undefined || contentIndex === undefined) return;
+        this.emit({ type: "reasoning-text-delta", threadId, turnId, itemId, contentIndex, delta });
+        return;
+      }
+      case "item/commandExecution/outputDelta": {
+        const itemId = asString(params.itemId);
+        const turnId = asString(params.turnId);
+        const delta = asString(params.delta);
+        if (itemId === undefined || turnId === undefined || delta === undefined) return;
+        this.emit({ type: "command-output-delta", threadId, turnId, itemId, delta });
+        return;
+      }
+      case "item/fileChange/patchUpdated": {
+        const itemId = asString(params.itemId);
+        const turnId = asString(params.turnId);
+        const changes = asArray(params.changes);
+        if (itemId === undefined || turnId === undefined || changes === undefined) return;
+        this.emit({ type: "file-change-patch-updated", threadId, turnId, itemId, changes });
+        return;
+      }
+      case "turn/plan/updated": {
+        const turnId = asString(params.turnId);
+        const plan = asArray(params.plan);
+        if (turnId === undefined || plan === undefined) return;
+        this.emit({
+          type: "plan-updated",
+          threadId,
+          turnId,
+          explanation: asString(params.explanation) ?? null,
+          plan,
+        });
+        return;
+      }
       case "warning": {
         const message = asString(params.message);
         if (message !== undefined) this.emit({ type: "warning", message });
@@ -331,7 +415,7 @@ export function mapItem(rawItem: unknown): StreamItem | undefined {
     case "agentMessage":
       return { kind: "agent-message", id, text: asString(item.text) ?? "" };
     default:
-      return { kind: "other", id, itemType: asString(item.type) ?? "unknown" };
+      return { kind: "other", id, itemType: asString(item.type) ?? "unknown", raw: item };
   }
 }
 
@@ -352,7 +436,13 @@ export function parseThreadStartResponse(response: unknown, fallbackCwd: string)
     approvalPolicy: formatApprovalPolicy(record.approvalPolicy),
     sandbox: formatSandboxPolicy(record.sandbox),
     historyMode: asString(thread.historyMode) ?? asString(record.historyMode) ?? null,
+    ...providerField(asString(record.modelProvider) ?? asString(thread.modelProvider)),
   };
+}
+
+/** Optional provider field: omitted when the server did not report one (older responses). */
+function providerField(value: string | undefined): { modelProvider?: string } {
+  return value === undefined ? {} : { modelProvider: value };
 }
 
 /** `AskForApproval` may be a string enum or the experimental `{granular: …}` object. */

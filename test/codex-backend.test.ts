@@ -124,6 +124,7 @@ describe("CodexBackend thread/start", () => {
       approvalPolicy: "on-request",
       sandbox: "read-only",
       historyMode: "paginated",
+      modelProvider: "openai",
     });
   });
 
@@ -436,9 +437,7 @@ describe("CodexBackend turn lifecycle", () => {
     const { transport, events, info } = await startedBackend();
 
     for (const [method, params] of [
-      ["turn/plan/updated", { threadId: info.threadId, turnId: "turn-1", explanation: null, plan: [{ step: "x", status: "pending" }] }],
       ["thread/tokenUsage/updated", { threadId: info.threadId, turnId: "turn-1", tokenUsage: { total: {}, last: {}, modelContextWindow: 1 } }],
-      ["item/reasoning/summaryTextDelta", { threadId: info.threadId, turnId: "turn-1", itemId: "r", delta: "think", summaryIndex: 0 }],
       ["serverRequest/resolved", { threadId: info.threadId, requestId: 0 }],
       ["deprecationNotice", { summary: "x", details: null }],
       ["someFutureNotification", { anything: true }],
@@ -447,6 +446,33 @@ describe("CodexBackend turn lifecycle", () => {
     }
 
     assert.deepEqual(events, []);
+  });
+
+  it("maps reasoning, command-output, patch-updated and plan notifications", async () => {
+    const { transport, events, info } = await startedBackend();
+    const base = { threadId: info.threadId, turnId: "turn-1" };
+
+    transport.server({ method: "item/reasoning/summaryPartAdded", params: { ...base, itemId: "r1", summaryIndex: 1 } });
+    transport.server({ method: "item/reasoning/summaryTextDelta", params: { ...base, itemId: "r1", summaryIndex: 1, delta: "thinking" } });
+    transport.server({ method: "item/reasoning/textDelta", params: { ...base, itemId: "r1", contentIndex: 0, delta: "raw" } });
+    transport.server({ method: "item/commandExecution/outputDelta", params: { ...base, itemId: "c1", delta: "stdout" } });
+    transport.server({
+      method: "item/fileChange/patchUpdated",
+      params: { ...base, itemId: "f1", changes: [{ path: "a.ts", kind: "update", diff: "@@" }] },
+    });
+    transport.server({
+      method: "turn/plan/updated",
+      params: { ...base, explanation: "why", plan: [{ step: "x", status: "inProgress" }] },
+    });
+
+    assert.deepEqual(events, [
+      { type: "reasoning-summary-part-added", ...base, itemId: "r1", summaryIndex: 1 },
+      { type: "reasoning-summary-delta", ...base, itemId: "r1", summaryIndex: 1, delta: "thinking" },
+      { type: "reasoning-text-delta", ...base, itemId: "r1", contentIndex: 0, delta: "raw" },
+      { type: "command-output-delta", ...base, itemId: "c1", delta: "stdout" },
+      { type: "file-change-patch-updated", ...base, itemId: "f1", changes: [{ path: "a.ts", kind: "update", diff: "@@" }] },
+      { type: "plan-updated", ...base, explanation: "why", plan: [{ step: "x", status: "inProgress" }] },
+    ]);
   });
 });
 

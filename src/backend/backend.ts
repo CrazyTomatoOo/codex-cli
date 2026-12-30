@@ -16,6 +16,8 @@ export interface ThreadStartInfo {
   /** Formatted sandbox policy, e.g. `read-only` / `workspace-write+net`. */
   readonly sandbox: string | null;
   readonly historyMode: string | null;
+  /** Provider reported by the server; used to retry after `modelProviderMismatch`. */
+  readonly modelProvider?: string | null;
 }
 
 /** Protocol-shaped user input. Kept here so the UI seam speaks the wire vocabulary. */
@@ -46,7 +48,13 @@ export type StreamItem =
       readonly clientId?: string;
     }
   | { readonly kind: "agent-message"; readonly id: string; readonly text: string }
-  | { readonly kind: "other"; readonly id: string; readonly itemType: string };
+  | {
+      readonly kind: "other";
+      readonly id: string;
+      readonly itemType: string;
+      /** Raw protocol item, forwarded so the session store keeps full fidelity. */
+      readonly raw?: unknown;
+    };
 
 export type TurnTerminalStatus = "completed" | "interrupted" | "failed";
 
@@ -77,6 +85,50 @@ export type BackendEvent =
   | { readonly type: "error"; readonly message: string; readonly willRetry: boolean }
   | { readonly type: "thread-compacted"; readonly threadId: string; readonly turnId: string }
   | {
+      readonly type: "reasoning-summary-part-added";
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly itemId: string;
+      readonly summaryIndex: number;
+    }
+  | {
+      readonly type: "reasoning-summary-delta";
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly itemId: string;
+      readonly summaryIndex: number;
+      readonly delta: string;
+    }
+  | {
+      readonly type: "reasoning-text-delta";
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly itemId: string;
+      readonly contentIndex: number;
+      readonly delta: string;
+    }
+  | {
+      readonly type: "command-output-delta";
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly itemId: string;
+      readonly delta: string;
+    }
+  | {
+      readonly type: "file-change-patch-updated";
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly itemId: string;
+      readonly changes: readonly unknown[];
+    }
+  | {
+      readonly type: "plan-updated";
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly explanation: string | null;
+      readonly plan: readonly unknown[];
+    }
+  | {
       readonly type: "backend-exited";
       readonly expected: boolean;
       readonly code: number | null;
@@ -106,10 +158,20 @@ export function backendErrorCode(error: unknown): number | undefined {
   return error instanceof BackendRequestError ? error.code : undefined;
 }
 
+/** Options for resuming/forking an existing thread through the backend seam. */
+export interface ThreadSwitchOptions {
+  /** Retry a `modelProviderMismatch` with the current provider passed explicitly. */
+  readonly modelProvider?: string | null;
+}
+
 /** What the app may ask of a backend. */
 export interface BackendClient {
   /** Opens a new Thread for the session's cwd. Called once, before the UI starts. */
   startThread(): Promise<ThreadStartInfo>;
+  /** `thread/resume { excludeTurns: true }`; adopts the thread for later turns. */
+  resumeThread(threadId: string, options?: ThreadSwitchOptions): Promise<ThreadStartInfo>;
+  /** `thread/fork { excludeTurns: true }`; adopts the new thread for later turns. */
+  forkThread(threadId: string, options?: ThreadSwitchOptions): Promise<ThreadStartInfo>;
   /** Starts a Turn with a single text input. */
   startTurn(input: StartTurnInput): Promise<{ turnId: string }>;
   /** Adds input to an already-running Turn (`turn/steer`). */

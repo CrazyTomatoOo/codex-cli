@@ -14,6 +14,9 @@ export interface SlashCommandSpec {
 
 export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
   { name: "quit", aliases: ["exit"], description: "退出 TUI（别名 /exit）" },
+  { name: "new", aliases: [], description: "新建会话" },
+  { name: "resume", aliases: [], description: "恢复历史会话（无参打开选择器，/resume <threadId> 直接恢复）" },
+  { name: "fork", aliases: [], description: "分叉当前会话副本并继续" },
 ];
 
 export interface ParsedSlashCommand {
