@@ -16,6 +16,8 @@ export interface ThreadStartInfo {
   /** Formatted sandbox policy, e.g. `read-only` / `workspace-write+net`. */
   readonly sandbox: string | null;
   readonly historyMode: string | null;
+  /** Provider reported by the server; used to retry after `modelProviderMismatch`. */
+  readonly modelProvider?: string | null;
 }
 
 /** The parts of a protocol item the first vertical slice renders. */
@@ -56,10 +58,20 @@ export type BackendEvent =
 
 export type BackendEventListener = (event: BackendEvent) => void;
 
+/** Options for resuming/forking an existing thread through the backend seam. */
+export interface ThreadSwitchOptions {
+  /** Retry a `modelProviderMismatch` with the current provider passed explicitly. */
+  readonly modelProvider?: string | null;
+}
+
 /** What the app may ask of a backend. */
 export interface BackendClient {
   /** Opens a new Thread for the session's cwd. Called once, before the UI starts. */
   startThread(): Promise<ThreadStartInfo>;
+  /** `thread/resume { excludeTurns: true }`; adopts the thread for later turns. */
+  resumeThread(threadId: string, options?: ThreadSwitchOptions): Promise<ThreadStartInfo>;
+  /** `thread/fork { excludeTurns: true }`; adopts the new thread for later turns. */
+  forkThread(threadId: string, options?: ThreadSwitchOptions): Promise<ThreadStartInfo>;
   /** Starts a Turn with a single text input. */
   startTurn(input: { text: string }): Promise<{ turnId: string }>;
   /** Interrupts the given Turn; a no-op error from the server is swallowed. */

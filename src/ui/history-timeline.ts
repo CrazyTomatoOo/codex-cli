@@ -1,0 +1,433 @@
+import {
+  Markdown,
+  truncateToWidth,
+  wrapTextWithAnsi,
+  type Component,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
+} from "@earendil-works/pi-tui";
+
+import type { OlderPageSource } from "../backend/history-pager.js";
+import {
+  SessionStore,
+  itemDisplayStatus,
+  type FileUpdate,
+  type SessionItem,
+  type SessionTurn,
+} from "../backend/session-store.js";
+import { createMarkdownTheme } from "../render/markdown-theme.js";
+import { type Palette, defaultPalette, dim } from "../render/styles.js";
+import { UserMessageCard } from "./cards/user-message.js";
+
+/**
+ * Mounted view of restored history.
+ *
+ * One component so the whole history is a single `ScrollView` child; the top entry stays the
+ * first rendered row. It pages upwards through `OlderPageSource` and compensates `scrollTop`
+ * after inserting older turns:
+ *
+ *     scrollTo(topBefore + addedLines, { disableFollow: true })
+ *
+ * so the line the user is reading does not move (`performance-and-windowing.md` §3.1). It
+ * never calls `scrollToEnd()`; that whitelist action belongs to the session switch itself.
+ */
+
+export interface ScrollPort {
+  readonly scrollTop: number;
+  scrollTo(position: number, options?: { disableFollow?: boolean }): void;
+}
+
+export interface HistoryTimelineOptions {
+  store: SessionStore;
+  pager: OlderPageSource;
+  palette?: Palette;
+  /** The live primary scroll view, read lazily so the app can create it after the TUI. */
+  scroll: () => ScrollPort;
+  requestRender: () => void;
+  toast?: (message: string) => void;
+  /** Width used if `loadOlder` runs before the first render. */
+  fallbackWidth?: number;
+}
+
+/** Guard threshold from the spec: visual rows above the first 24 trigger a prefetch. */
+export const UPWARD_PREFETCH_THRESHOLD = 24;
+
+export class HistoryTimeline implements Component {
+  private readonly store: SessionStore;
+  private readonly pager: OlderPageSource;
+  private readonly palette: Palette;
+  private readonly scroll: () => ScrollPort;
+  private readonly requestRender: () => void;
+  private readonly toast: (message: string) => void;
+  private readonly fallbackWidth: number;
+
+  private turnViews: HistoryTurnView[] = [];
+  private loading = false;
+  private failed = false;
+  private contentRevision = 0;
+  private lastWidth: number | undefined;
+  private loadPromise: Promise<void> | undefined;
+  private cache:
+    | {
+        width: number;
+        revision: number;
+        loading: boolean;
+        failed: boolean;
+        cursor: string | null;
+        lines: readonly string[];
+      }
+    | undefined;
+
+  constructor(options: HistoryTimelineOptions) {
+    this.store = options.store;
+    this.pager = options.pager;
+    this.palette = options.palette ?? defaultPalette;
+    this.scroll = options.scroll;
+    this.requestRender = options.requestRender;
+    this.toast = options.toast ?? (() => {});
+    this.fallbackWidth = options.fallbackWidth ?? 80;
+    this.rebuildViews();
+  }
+
+  /** Theme change: drop the composed lines and every turn view's width cache. */
+  invalidate(): void {
+    this.cache = undefined;
+    for (const view of this.turnViews) view.invalidate();
+  }
+
+  get isLoadingMore(): boolean {
+    return this.loading;
+  }
+
+  get loadFailed(): boolean {
+    return this.failed;
+  }
+
+  render(width: number): readonly string[] {
+    const effectiveWidth = Math.max(1, Math.floor(width));
+    this.lastWidth = effectiveWidth;
+
+    if (
+      this.cache !== undefined &&
+      this.cache.width === effectiveWidth &&
+      this.cache.revision === this.contentRevision &&
+      this.cache.loading === this.loading &&
+      this.cache.failed === this.failed &&
+      this.cache.cursor === this.store.nextCursor
+    ) {
+      return this.cache.lines;
+    }
+
+    const lines: string[] = [...this.topArea(effectiveWidth)];
+    for (const view of this.turnViews) lines.push(...view.render(effectiveWidth));
+    this.cache = {
+      width: effectiveWidth,
+      revision: this.contentRevision,
+      loading: this.loading,
+      failed: this.failed,
+      cursor: this.store.nextCursor,
+      lines,
+    };
+    return lines;
+  }
+
+  /** Clicking the top entry loads older turns even before the auto-prefetch threshold. */
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (event.type !== "click" || event.button !== "left" || event.y !== 0) return undefined;
+    if (!this.pager.canLoadOlder || this.loading) return undefined;
+    void this.loadOlder();
+    return { handled: true };
+  }
+
+  /**
+   * Called after input that may have scrolled the timeline. Fires once per crossing of the
+   * threshold; keeps the loaded state untouched when there is no cursor or a request is live.
+   */
+  maybePrefetch(scrollTop: number = this.scroll().scrollTop): boolean {
+    if (scrollTop >= UPWARD_PREFETCH_THRESHOLD) return false;
+    if (this.loading || !this.pager.canLoadOlder) return false;
+    void this.loadOlder();
+    return true;
+  }
+
+  /** Loads one older page and keeps the viewport anchored. Returns after the page settles. */
+  async loadOlder(): Promise<void> {
+    if (this.loadPromise !== undefined) return this.loadPromise;
+    if (this.loading || !this.pager.canLoadOlder) return;
+
+    this.loading = true;
+    this.failed = false;
+    this.requestRender();
+
+    const width = this.lastWidth ?? this.fallbackWidth;
+    const scroll = this.scroll();
+    const topBefore = scroll.scrollTop;
+    const linesBefore = this.contentLineCount(width);
+
+    const promise = (async () => {
+      const outcome = await this.pager.loadOlderPage();
+      if (outcome.kind === "page") {
+        this.rebuildViews();
+        const addedLines = this.contentLineCount(width) - linesBefore;
+        // disableFollow makes the compensation authoritative: the view must not snap back
+        // to the end just because it happens to sit at maxScrollTop.
+        scroll.scrollTo(Math.max(0, topBefore + addedLines), { disableFollow: true });
+        this.failed = false;
+      } else if (outcome.kind === "legacy-unsupported" || outcome.kind === "error") {
+        this.failed = true;
+        this.toast(outcome.message);
+      }
+      this.loading = false;
+      this.requestRender();
+    })();
+
+    this.loadPromise = promise;
+    try {
+      await promise;
+    } finally {
+      this.loadPromise = undefined;
+    }
+  }
+
+  private rebuildViews(): void {
+    this.turnViews = this.store.turns.map((turn) => new HistoryTurnView(turn, this.palette));
+    this.contentRevision += 1;
+  }
+
+  private contentLineCount(width: number): number {
+    let count = 0;
+    for (const view of this.turnViews) count += view.render(width).length;
+    return count;
+  }
+
+  private topArea(width: number): readonly string[] {
+    const lines = [this.entryLine(width)];
+    if (this.loading) lines.push(pad(dim("↑ 正在加载更早的历史…"), width));
+    lines.push(pad("", width));
+    return lines;
+  }
+
+  private entryLine(width: number): string {
+    if (this.store.nextCursor === null) return pad(dim("已到会话开头"), width);
+    if (this.failed) return pad(this.palette.warn("[重试加载]"), width);
+    return pad(this.palette.accent("[加载更早 5 轮]"), width);
+  }
+}
+
+/** One restored Turn; immutable snapshot, cached by width. */
+class HistoryTurnView implements Component {
+  private readonly turn: SessionTurn;
+  private readonly palette: Palette;
+  private cache: { width: number; lines: readonly string[] } | undefined;
+
+  constructor(turn: SessionTurn, palette: Palette) {
+    this.turn = turn;
+    this.palette = palette;
+  }
+
+  invalidate(): void {
+    this.cache = undefined;
+  }
+
+  render(width: number): readonly string[] {
+    const effectiveWidth = Math.max(1, Math.floor(width));
+    if (this.cache?.width === effectiveWidth) return this.cache.lines;
+
+    const lines: string[] = [];
+    for (const item of this.turn.items) lines.push(...renderItem(this.turn, item, this.palette, effectiveWidth));
+
+    if (this.turn.status === "failed") {
+      lines.push(
+        pad(this.palette.error(`✗ Turn 失败 · ${this.turn.error?.message ?? "未知错误"}`), effectiveWidth),
+      );
+    } else if (this.turn.status === "interrupted") {
+      lines.push(pad(dim("— Turn 已中断 —"), effectiveWidth));
+    }
+    lines.push(pad("", effectiveWidth));
+
+    this.cache = { width: effectiveWidth, lines };
+    return lines;
+  }
+}
+
+function renderItem(turn: SessionTurn, item: SessionItem, palette: Palette, width: number): readonly string[] {
+  switch (item.kind) {
+    case "userMessage":
+      return new UserMessageCard(item.text, { palette }).render(width);
+    case "agentMessage":
+      if (item.text === "") return [];
+      return new Markdown(item.text, 2, 0, createMarkdownTheme(palette)).render(width);
+    case "reasoning":
+      return renderReasoning(item, palette, width);
+    case "commandExecution":
+      return renderCommand(turn, item, palette, width);
+    case "fileChange":
+      return renderFileChange(turn, item, palette, width);
+    case "mcpToolCall":
+      return renderMcp(item, palette, width);
+    case "webSearch":
+      return renderWebSearch(item, palette, width);
+    case "plan":
+      return renderPlan(item, palette, width);
+    case "contextCompaction":
+      return [pad(dim("── 上下文已压缩（compacted）──"), width)];
+    case "other":
+      return [];
+  }
+}
+
+function renderReasoning(item: Extract<SessionItem, { kind: "reasoning" }>, palette: Palette, width: number): readonly string[] {
+  const summaries = item.summary.filter((entry) => entry.trim() !== "");
+  const lines: string[] = [pad(palette.muted(`思考过程 · ${summaries.length} 段`), width)];
+  for (const summary of summaries) {
+    const bodyWidth = Math.max(1, width - 2);
+    for (const wrapped of wrapTextWithAnsi(summary, bodyWidth)) {
+      lines.push(pad(`${palette.accentSoft("│")} ${dim(wrapped)}`, width));
+    }
+  }
+  return lines;
+}
+
+function renderCommand(
+  turn: SessionTurn,
+  item: Extract<SessionItem, { kind: "commandExecution" }>,
+  palette: Palette,
+  width: number,
+): readonly string[] {
+  const status = displayStatusLabel(turn, item, palette);
+  const firstLine = item.command.split("\n")[0] ?? "";
+  const lines: string[] = [pad(`${palette.accent("$")} ${firstLine}${status === "" ? "" : `  ${status}`}`, width)];
+
+  const output = item.aggregatedOutput.replace(/\n$/, "");
+  if (output !== "") {
+    const rows = output.split("\n");
+    const tail = rows.length > 15 ? rows.slice(-15) : rows;
+    if (rows.length > tail.length) {
+      lines.push(pad(dim(`  … 已省略上方 ${rows.length - tail.length} 行`), width));
+    }
+    for (const row of tail) lines.push(pad(dim(`  ${row}`), width));
+  }
+  return lines;
+}
+
+function renderFileChange(
+  turn: SessionTurn,
+  item: Extract<SessionItem, { kind: "fileChange" }>,
+  palette: Palette,
+  width: number,
+): readonly string[] {
+  let added = 0;
+  let deleted = 0;
+  for (const change of item.changes) {
+    const counts = countDiff(change);
+    added += counts.added;
+    deleted += counts.deleted;
+  }
+
+  const status = displayStatusLabel(turn, item, palette);
+  const header = `修改 ${item.changes.length} 个文件 · +${added} −${deleted}`;
+  const lines: string[] = [pad(`${palette.text(header)}${status === "" ? "" : `  ${status}`}`, width)];
+  for (const change of item.changes) {
+    const counts = countDiff(change);
+    lines.push(pad(dim(`  ${fileMarker(change)} ${fileLabel(change)} +${counts.added} −${counts.deleted}`), width));
+  }
+  return lines;
+}
+
+function renderMcp(
+  item: Extract<SessionItem, { kind: "mcpToolCall" }>,
+  palette: Palette,
+  width: number,
+): readonly string[] {
+  const duration = item.durationMs === null ? "" : ` · ${formatDuration(item.durationMs)}`;
+  const header = `⚒ ${item.server}/${item.tool} · ${item.status}${duration}`;
+  const lines = [pad(palette.text(header), width)];
+  const args = safeJson(item.arguments);
+  if (args !== "") lines.push(pad(dim(`  参数 ${args}`), width));
+  if (item.error !== null) lines.push(pad(palette.error(`  ✗ ${item.error.message}`), width));
+  return lines;
+}
+
+function renderWebSearch(
+  item: Extract<SessionItem, { kind: "webSearch" }>,
+  palette: Palette,
+  width: number,
+): readonly string[] {
+  const count = item.results?.length ?? 0;
+  return [pad(`${palette.accent("⌕")} 搜索：${item.query} · ${count} 条结果`, width)];
+}
+
+function renderPlan(item: Extract<SessionItem, { kind: "plan" }>, palette: Palette, width: number): readonly string[] {
+  const lines: string[] = [pad(palette.muted("Plan"), width)];
+  const bodyWidth = Math.max(1, width - 2);
+  for (const source of item.text.split("\n")) {
+    for (const wrapped of source === "" ? [""] : wrapTextWithAnsi(source, bodyWidth)) {
+      lines.push(pad(`  ${wrapped}`, width));
+    }
+  }
+  return lines;
+}
+
+function displayStatusLabel(turn: SessionTurn, item: SessionItem, palette: Palette): string {
+  const status = itemDisplayStatus(turn, item);
+  switch (status) {
+    case "completed":
+      return palette.ok("✓ 完成");
+    case "failed":
+      return palette.error("✗ 失败");
+    case "declined":
+      return dim("⊘ 已拒绝");
+    case "interrupted":
+      return dim("◼ 已中断");
+    case "inProgress":
+      return dim("… 未完成");
+  }
+}
+
+function fileMarker(change: FileUpdate): string {
+  if (change.kind === "add") return "A";
+  if (change.kind === "delete") return "D";
+  return change.movePath === null ? "M" : "R";
+}
+
+function fileLabel(change: FileUpdate): string {
+  return change.movePath === null ? change.path : `${change.path} -> ${change.movePath}`;
+}
+
+/** Counts `+`/`-` content lines; add/delete payloads are raw text (no diff markers). */
+function countDiff(change: FileUpdate): { added: number; deleted: number } {
+  if (change.kind === "add") return { added: countLines(change.diff), deleted: 0 };
+  if (change.kind === "delete") return { added: 0, deleted: countLines(change.diff) };
+
+  let added = 0;
+  let deleted = 0;
+  for (const line of change.diff.split("\n")) {
+    if (line.startsWith("+++") || line.startsWith("---")) continue;
+    if (line.startsWith("+")) added += 1;
+    else if (line.startsWith("-")) deleted += 1;
+  }
+  return { added, deleted };
+}
+
+function countLines(text: string): number {
+  if (text === "") return 0;
+  return text.replace(/\n$/, "").split("\n").length;
+}
+
+function formatDuration(ms: number): string {
+  return ms >= 1_000 ? `${(ms / 1_000).toFixed(1)}s` : `${ms}ms`;
+}
+
+function safeJson(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  try {
+    const text = JSON.stringify(value);
+    return text === undefined ? "" : text;
+  } catch {
+    return "";
+  }
+}
+
+function pad(line: string, width: number): string {
+  return truncateToWidth(line, width, "", true);
+}
