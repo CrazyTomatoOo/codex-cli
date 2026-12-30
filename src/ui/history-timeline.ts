@@ -16,6 +16,7 @@ import { AssistantMarkdownCard } from "./cards/assistant-markdown.js";
 import { CommandCard, type CommandStatus } from "./cards/command.js";
 import { FileChangeCard, type FileChangeStatus } from "./cards/file-change.js";
 import { ErrorCard } from "./cards/error.js";
+import { ImageCard, type ImageViewerSource } from "./cards/image.js";
 import { McpCard } from "./cards/mcp.js";
 import { NoticeCard } from "./cards/notice-line.js";
 import { PlanCard, PlanTextCard } from "./cards/plan.js";
@@ -54,6 +55,16 @@ export interface HistoryTimelineOptions {
   toast?: (message: string) => void;
   /** Width used if `loadOlder` runs before the first render. */
   fallbackWidth?: number;
+  /** App-level image overlay, injected so restored images open the same viewer as live ones. */
+  openImageViewer?: (source: ImageViewerSource) => void;
+  openOriginalImage?: (path: string) => void;
+  forceImageFallback?: boolean;
+}
+
+interface HistoryImageActions {
+  readonly openImageViewer?: (source: ImageViewerSource) => void;
+  readonly openOriginalImage?: (path: string) => void;
+  readonly forceImageFallback: boolean;
 }
 
 /** Guard threshold from the spec: visual rows above the first 24 trigger a prefetch. */
@@ -67,6 +78,7 @@ export class HistoryTimeline implements Component {
   private readonly requestRender: () => void;
   private readonly toast: (message: string) => void;
   private readonly fallbackWidth: number;
+  private readonly imageActions: HistoryImageActions;
 
   private turnViews: HistoryTurnView[] = [];
   private loading = false;
@@ -99,6 +111,11 @@ export class HistoryTimeline implements Component {
     this.requestRender = options.requestRender;
     this.toast = options.toast ?? (() => {});
     this.fallbackWidth = options.fallbackWidth ?? 80;
+    this.imageActions = {
+      ...(options.openImageViewer === undefined ? {} : { openImageViewer: options.openImageViewer }),
+      ...(options.openOriginalImage === undefined ? {} : { openOriginalImage: options.openOriginalImage }),
+      forceImageFallback: options.forceImageFallback ?? false,
+    };
     this.rebuildViews();
   }
 
@@ -211,7 +228,7 @@ export class HistoryTimeline implements Component {
   }
 
   private rebuildViews(): void {
-    this.turnViews = this.store.turns.map((turn) => new HistoryTurnView(turn, this.cardContext));
+    this.turnViews = this.store.turns.map((turn) => new HistoryTurnView(turn, this.cardContext, this.imageActions));
     this.contentRevision += 1;
   }
 
@@ -259,9 +276,9 @@ class HistoryTurnView implements Component {
   private readonly views: readonly Component[];
   private cache: { width: number; lines: readonly string[] } | undefined;
 
-  constructor(turn: SessionTurn, context: CardContext) {
+  constructor(turn: SessionTurn, context: CardContext, imageActions: HistoryImageActions) {
     const views: Component[] = [];
-    for (const item of turn.items) views.push(...createHistoryItemViews(turn, item, context));
+    for (const item of turn.items) views.push(...createHistoryItemViews(turn, item, context, imageActions));
 
     if (turn.plan !== null && turn.plan.length > 0) {
       const planCard = new PlanCard({ id: `plan-${turn.id}`, context });
@@ -325,10 +342,20 @@ class StaticLines implements Component {
 }
 
 /** A restored item renders through the same card classes the live timeline uses. */
-function createHistoryItemViews(turn: SessionTurn, item: SessionItem, context: CardContext): readonly Component[] {
+function createHistoryItemViews(
+  turn: SessionTurn,
+  item: SessionItem,
+  context: CardContext,
+  imageActions: HistoryImageActions,
+): readonly Component[] {
   switch (item.kind) {
-    case "userMessage":
-      return [new UserMessageCard(item.text, { palette: context.theme })];
+    case "userMessage": {
+      const views: Component[] = [new UserMessageCard(item.text, { palette: context.theme })];
+      item.images.forEach((path, index) => {
+        views.push(createHistoryImageCard(`${item.id}:image:${String(index)}`, context, imageActions, { kind: "file", path }));
+      });
+      return views;
+    }
     case "agentMessage":
       if (item.text === "") return [];
       {
@@ -381,7 +408,19 @@ function createHistoryItemViews(turn: SessionTurn, item: SessionItem, context: C
         images: result.images,
         errorMessage: item.error?.message ?? null,
       });
-      return [card];
+      const views: Component[] = [card];
+      result.images.forEach((image, index) => {
+        const extension = image.mimeType === "image/jpeg" ? "jpg" : "png";
+        views.push(
+          createHistoryImageCard(`${item.id}:image:${String(index)}`, context, imageActions, {
+            kind: "inline",
+            data: image.data,
+            mimeType: image.mimeType,
+            filename: `${item.server}-${item.tool}-${String(index + 1)}.${extension}`,
+          }),
+        );
+      });
+      return views;
     }
     case "webSearch":
       return [new WebSearchCard({ id: item.id, context, query: item.query, results: item.results })];
@@ -401,6 +440,22 @@ function createHistoryItemViews(turn: SessionTurn, item: SessionItem, context: C
     case "other":
       return [];
   }
+}
+
+function createHistoryImageCard(
+  id: string,
+  context: CardContext,
+  actions: HistoryImageActions,
+  source: { kind: "inline"; data: string; mimeType: string; filename?: string } | { kind: "file"; path: string },
+): ImageCard {
+  return new ImageCard({
+    id,
+    context,
+    source,
+    ...(actions.openImageViewer === undefined ? {} : { openViewer: actions.openImageViewer }),
+    ...(actions.openOriginalImage === undefined ? {} : { openOriginal: actions.openOriginalImage }),
+    ...(actions.forceImageFallback ? { forceFallback: true } : {}),
+  });
 }
 
 function settledFileChangeStatus(

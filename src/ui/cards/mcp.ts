@@ -132,9 +132,7 @@ export class McpCard extends BaseCard {
       if (lines.length > resultBudget) rows.push(theme.muted(`… 另有 ${String(lines.length - resultBudget)} 行`));
     }
 
-    for (const image of this.resultImages) {
-      rows.push(theme.muted(`[图片 ${image.mimeType}]`));
-    }
+    // Inline image payloads render through the dedicated ImageCard siblings (media slice).
     return rows;
   }
 

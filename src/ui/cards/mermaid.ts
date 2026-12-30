@@ -120,7 +120,7 @@ export class MermaidCard extends BaseCard {
   }
 
   /** Alias the search/export contract asks for: the raw Mermaid source, ANSI-free. */
-  getSearchableText(): string {
+  override getSearchableText(): string {
     return this.source;
   }
 

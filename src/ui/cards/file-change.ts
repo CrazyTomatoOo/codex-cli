@@ -552,7 +552,7 @@ export class FileChangeCard extends BaseCard {
   }
 
   /** Alias required by the full-card search ticket (#24); plain text is the search source. */
-  getSearchableText(): string {
+  override getSearchableText(): string {
     return this.plainText();
   }
 

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { basename } from "node:path";
 
 import {
   Container,
@@ -8,6 +9,7 @@ import {
   Spacer,
   TuiAltScreen,
   VStack,
+  getImageDimensions,
   matchesKey,
   type Component,
   type EditorTheme,
@@ -30,6 +32,7 @@ import { isExpectedTurnMismatchError, isNoActiveTurnError, isNotSteerableError }
 import { parseFileChanges, SessionStore, type SessionNotice } from "../backend/session-store.js";
 import { TurnTracker } from "../backend/turn-tracker.js";
 import { buildUserInput } from "../backend/user-input.js";
+import { createClipboardReader, writeClipboardImage, type ClipboardImage, type ClipboardSource } from "../clipboard.js";
 import { type Clock, systemClock, type TimerId } from "../clock.js";
 import {
   DEFAULT_TUI_CONFIG,
@@ -39,6 +42,7 @@ import {
   type TuiConfig,
 } from "../config/toml-config.js";
 import { createHighlightCode } from "../render/highlight.js";
+import { registerImageTranscoder } from "../render/image-codec.js";
 import { MermaidEngine } from "../render/mermaid-engine.js";
 import { BUILTIN_THEME_NAMES, type Theme } from "../render/palette.js";
 import {
@@ -49,7 +53,9 @@ import {
 } from "./density.js";
 import { type Palette, dim } from "../render/styles.js";
 import { createCardContext, type CardContext, type FullViewDocument } from "./cards/base-card.js";
+import { AttachmentChipBar, AttachmentStore, type ImageAttachment } from "./chips.js";
 import { CommandCard } from "./cards/command.js";
+import { ImageCard, type ImageSource, type ImageViewerSource } from "./cards/image.js";
 import { AssistantMarkdownCard } from "./cards/assistant-markdown.js";
 import { FileChangeCard } from "./cards/file-change.js";
 import { McpCard } from "./cards/mcp.js";
@@ -63,8 +69,10 @@ import { Footer, type FooterActivity, type FooterState } from "./footer.js";
 import type { PlanSummary, RateWindowSummary } from "./footer-segments.js";
 import { HistoryTimeline } from "./history-timeline.js";
 import { InterruptGate, routeGlobalKey } from "./key-routing.js";
+import { openLocalFile } from "./open-external.js";
 import { ConflictDialog, type ConflictChoice, type ConflictVariant } from "./overlays/conflict-dialog.js";
 import { FullViewOverlay } from "./overlays/full-view.js";
+import { ImageViewerOverlay } from "./overlays/image-viewer.js";
 import { MermaidZoomOverlay } from "./overlays/mermaid-zoom.js";
 import { SessionPicker } from "./overlays/session-picker.js";
 import { QueuePreviewBar } from "./queue-preview.js";
@@ -111,6 +119,12 @@ export interface CreateAppOptions {
   configHome?: string;
   /** Window for the idle double-Ctrl+C exit, default 2000ms. */
   doubleCtrlCWindowMs?: number;
+  /** Clipboard source for `Ctrl+V`; defaults to the native + OS fallback reader. */
+  clipboard?: ClipboardSource;
+  /** Directory for pasted attachment temp files; defaults to a folder under the OS temp dir. */
+  attachmentDir?: string;
+  /** Force the restricted image preview even on Kitty terminals (tests / user override). */
+  forceImageFallback?: boolean;
 }
 
 export interface AppExit {
@@ -168,6 +182,14 @@ class TuiApp implements App {
   private readonly editor: Editor;
   private readonly queue = new InputQueue();
   private readonly queuePreview: QueuePreviewBar;
+  private readonly attachments = new AttachmentStore();
+  private readonly chips: AttachmentChipBar;
+  private readonly clipboard: ClipboardSource;
+  private readonly attachmentDir: string | undefined;
+  private readonly forceImageFallback: boolean;
+  private readonly imageCards = new Set<string>();
+  private imageViewerOverlay: OverlayHandle | undefined;
+  private imageViewerInstance: ImageViewerOverlay | undefined;
   private readonly footer: Footer;
   private readonly timeline = new Container();
   private readonly scroll: ScrollView;
@@ -232,6 +254,22 @@ class TuiApp implements App {
 
     this.editor = new Editor(this.tui, buildEditorTheme(this.palette), { paddingX: 1 });
     this.editor.onSubmit = (text) => this.handleSubmit(text);
+    this.clipboard = options.clipboard ?? createClipboardReader();
+    this.attachmentDir = options.attachmentDir;
+    this.forceImageFallback = options.forceImageFallback ?? false;
+    registerImageTranscoder();
+    this.chips = new AttachmentChipBar({
+      store: this.attachments,
+      requestRender: () => this.requestRender(),
+      onRemove: (attachment) => {
+        this.attachments.remove(attachment.id);
+        this.requestRender();
+      },
+      onClear: () => {
+        this.attachments.clear();
+        this.requestRender();
+      },
+    });
     this.queuePreview = new QueuePreviewBar({
       queue: this.queue,
       palette: this.palette,
@@ -272,6 +310,7 @@ class TuiApp implements App {
       pins: this.pins,
       requestRender: () => this.requestRender(),
       openFullView: (document) => this.openFullView(document),
+      viewportRows: () => this.options.terminal.rows,
     });
 
     this.scroll = new ScrollView(this.timeline, { follow: "end", primary: true, scrollbar: "always" });
@@ -285,6 +324,7 @@ class TuiApp implements App {
         { component: this.scroll, basis: "auto", grow: 1 },
         { component: this.readOnlyBanner, basis: "auto", shrink: 0 },
         { component: this.queuePreview, basis: "auto", shrink: 0 },
+        { component: this.chips, basis: "auto", shrink: 0 },
         { component: new Spacer(1), basis: "auto", shrink: 0 },
         { component: this.editor, basis: "auto", shrink: 0 },
         { component: this.footer, basis: "auto", shrink: 0 },
@@ -343,6 +383,12 @@ class TuiApp implements App {
       this.cycleDensity();
       return { consume: true };
     }
+    if (matchesKey(data, "ctrl+v")) {
+      // Consume immediately: the clipboard read is async. Text falls back to an explicit
+      // insert, so the event is neither swallowed nor pasted a second time by the Editor.
+      void this.pasteClipboard();
+      return { consume: true };
+    }
     const result = routeGlobalKey(data, {
       activeTurnId: this.turns.activeTurnId,
       editorText: () => this.editor.getExpandedText().trim(),
@@ -375,8 +421,10 @@ class TuiApp implements App {
       return;
     }
     const text = this.editor.getExpandedText().trim();
-    if (text === "") return;
-    this.queue.enqueue({ text });
+    const images = this.attachments.paths();
+    if (text === "" && images.length === 0) return;
+    this.queue.enqueue({ text, images });
+    this.attachments.clear();
     this.editor.setText("");
     this.requestRender();
     this.flash(`已加入待发队列（${this.queue.size} 条）`);
@@ -393,6 +441,56 @@ class TuiApp implements App {
     }
     this.lastCtrlCAt = now;
     this.flash("再按一次 Ctrl+C 退出");
+  }
+
+  /**
+   * `Ctrl+V` (`keybindings-and-commands.md` §3.3): image first, text fallback. The caller
+   * always consumes the key; text is inserted explicitly at the cursor so the Editor never
+   * pastes it a second time.
+   */
+  private async pasteClipboard(): Promise<void> {
+    let image: ClipboardImage | null = null;
+    try {
+      image = await this.clipboard.getImage();
+    } catch {
+      image = null;
+    }
+    if (image !== null) {
+      await this.attachClipboardImage(image);
+      return;
+    }
+
+    let text: string | null = null;
+    try {
+      text = await this.clipboard.getText();
+    } catch {
+      text = null;
+    }
+    if (text !== null && text !== "") {
+      this.editor.insertTextAtCursor(text);
+      this.requestRender();
+    }
+  }
+
+  private async attachClipboardImage(image: ClipboardImage): Promise<void> {
+    try {
+      const path = await writeClipboardImage(image.bytes, image.mimeType, this.attachmentDir);
+      const dimensions = getImageDimensions(Buffer.from(image.bytes).toString("base64"), image.mimeType);
+      const attachment: ImageAttachment = {
+        id: randomUUID(),
+        path,
+        name: basename(path),
+        widthPx: dimensions?.widthPx ?? 0,
+        heightPx: dimensions?.heightPx ?? 0,
+        bytes: image.bytes.length,
+        mimeType: image.mimeType,
+      };
+      this.attachments.add(attachment);
+      this.requestRender();
+      this.flash(`已附加图片：${attachment.name}（${String(attachment.widthPx)}×${String(attachment.heightPx)}）`);
+    } catch (error) {
+      this.flash(`读取剪贴板图片失败：${messageOf(error)}`);
+    }
   }
 
   /** The shared interrupt path for Esc (empty Editor) and Ctrl+C while a Turn runs. */
@@ -412,7 +510,7 @@ class TuiApp implements App {
   private handleSubmit(raw: string): void {
     if (this.shuttingDown) return;
     const text = raw.trim();
-    if (text === "") return;
+    if (text === "" && this.attachments.size === 0) return;
 
     if (text.startsWith("/")) {
       this.handleSlashCommand(text);
@@ -429,7 +527,7 @@ class TuiApp implements App {
       return;
     }
 
-    void this.startTurn(text);
+    void this.startTurn(text, { attachments: [...this.attachments.attachments] });
   }
 
   private handleSlashCommand(text: string): void {
@@ -679,6 +777,7 @@ class TuiApp implements App {
         if (this.userItems.has(item.id)) return;
         this.userItems.add(item.id);
         this.appendToTimeline(new UserMessageCard(item.text, { palette: this.palette }));
+        this.appendUserImageCards(item.id, item.images ?? []);
         return;
       }
       case "agent-message": {
@@ -755,6 +854,7 @@ class TuiApp implements App {
           errorMessage: item.errorMessage,
           arguments: item.arguments,
         });
+        this.appendMcpImageCards(item);
         return;
       case "web-search":
         this.ensureWebSearchCard(item).setResults(item.results);
@@ -927,6 +1027,41 @@ class TuiApp implements App {
     return card;
   }
 
+  /** One ImageCard per `localImage` path echoed in a user message (deduped by item id). */
+  private appendUserImageCards(itemId: string, paths: readonly string[]): void {
+    paths.forEach((path, index) => {
+      const id = `${itemId}:image:${String(index)}`;
+      if (this.imageCards.has(id)) return;
+      this.imageCards.add(id);
+      this.appendToTimeline(this.createImageCard(id, { kind: "file", path }));
+    });
+  }
+
+  /** One ImageCard per inline image payload in an MCP tool result. */
+  private appendMcpImageCards(item: Extract<StreamItem, { kind: "mcp" }>): void {
+    item.images.forEach((image, index) => {
+      const id = `${item.id}:image:${String(index)}`;
+      if (this.imageCards.has(id)) return;
+      this.imageCards.add(id);
+      const extension = image.mimeType === "image/jpeg" ? "jpg" : "png";
+      const filename = `${item.server}-${item.tool}-${String(index + 1)}.${extension}`;
+      this.appendToTimeline(
+        this.createImageCard(id, { kind: "inline", data: image.data, mimeType: image.mimeType, filename }),
+      );
+    });
+  }
+
+  private createImageCard(id: string, source: ImageSource): ImageCard {
+    return new ImageCard({
+      id,
+      context: this.cardContext,
+      source,
+      openViewer: (viewer) => this.openImageViewer(viewer),
+      openOriginal: (path) => this.openOriginalImage(path),
+      ...(this.forceImageFallback ? { forceFallback: true } : {}),
+    });
+  }
+
   private appendNotice(text: string, style: (value: string) => string): void {
     this.appendToTimeline(new NoticeCard(text, { style, palette: this.palette }));
   }
@@ -950,8 +1085,17 @@ class TuiApp implements App {
 
   private async startTurn(
     text: string,
-    options: { clientUserMessageId?: string; card?: UserMessageCard; queueItem?: QueuedInput } = {},
+    options: {
+      clientUserMessageId?: string;
+      card?: UserMessageCard;
+      queueItem?: QueuedInput;
+      /** Queue items already carry their own attachment paths. */
+      images?: readonly string[];
+      /** Chip attachments of this message: removed only after the backend confirms the send. */
+      attachments?: readonly ImageAttachment[];
+    } = {},
   ): Promise<void> {
+    const images = options.images ?? options.attachments?.map((attachment) => attachment.path) ?? [];
     this.turns.beginStart();
     this.updateFooter({ activity: "running", transient: null });
     this.startSpinner();
@@ -959,11 +1103,13 @@ class TuiApp implements App {
     try {
       const { turnId } = await this.options.backend.startTurn({
         text,
+        ...(images.length === 0 ? {} : { input: buildUserInput(text, images) }),
         ...(options.clientUserMessageId === undefined ? {} : { clientUserMessageId: options.clientUserMessageId }),
       });
       this.turns.endStart();
       this.noteTurnStarted(turnId);
       options.card?.markSent();
+      this.clearSentAttachments(options.attachments);
       this.scroll.scrollToEnd();
     } catch (error) {
       this.turns.endStart();
@@ -1005,6 +1151,8 @@ class TuiApp implements App {
     }
 
     const clientUserMessageId = randomUUID();
+    const attachments = [...this.attachments.attachments];
+    const images = attachments.map((attachment) => attachment.path);
     const card = new UserMessageCard(text, {
       roleLabel: "你",
       palette: this.palette,
@@ -1014,7 +1162,13 @@ class TuiApp implements App {
     this.pendingSteerCards.set(clientUserMessageId, card);
     this.appendToTimeline(card);
 
-    void this.sendSteer({ expectedTurnId, clientUserMessageId, input: buildUserInput(text) }, card, text, true);
+    void this.sendSteer(
+      { expectedTurnId, clientUserMessageId, input: buildUserInput(text, images) },
+      card,
+      text,
+      true,
+      attachments,
+    );
   }
 
   /** One `turn/steer` attempt; a stale `expectedTurnId` is retried exactly once. */
@@ -1023,21 +1177,24 @@ class TuiApp implements App {
     card: UserMessageCard,
     text: string,
     mayRetry: boolean,
+    attachments: readonly ImageAttachment[] = [],
   ): Promise<void> {
     try {
       await this.options.backend.steerTurn(params);
       card.markSent();
+      this.clearSentAttachments(attachments);
       this.requestRender();
     } catch (error) {
       const latest = this.turns.activeTurnId;
       if (mayRetry && isExpectedTurnMismatchError(error) && latest !== null && latest !== params.expectedTurnId) {
-        await this.sendSteer({ ...params, expectedTurnId: latest }, card, text, false);
+        await this.sendSteer({ ...params, expectedTurnId: latest }, card, text, false, attachments);
         return;
       }
       if (isNotSteerableError(error)) {
         this.pendingSteerCards.delete(params.clientUserMessageId);
         this.removeTimelineItem(card);
-        this.queue.enqueue({ text });
+        this.queue.enqueue({ text, images: attachments.map((attachment) => attachment.path) });
+        this.clearSentAttachments(attachments);
         this.requestRender();
         this.flash("本轮不可插话，已转为本轮结束后发送");
         return;
@@ -1046,13 +1203,14 @@ class TuiApp implements App {
         if (this.turns.isStarting) {
           this.pendingSteerCards.delete(params.clientUserMessageId);
           this.removeTimelineItem(card);
-          this.queue.enqueue({ text });
+          this.queue.enqueue({ text, images: attachments.map((attachment) => attachment.path) });
+          this.clearSentAttachments(attachments);
           this.requestRender();
           this.flash("当前 Turn 正在切换，已放入待发队列");
           return;
         }
         this.turns.clearActive();
-        await this.startTurn(text, { clientUserMessageId: params.clientUserMessageId, card });
+        await this.startTurn(text, { clientUserMessageId: params.clientUserMessageId, card, attachments });
         return;
       }
       this.pendingSteerCards.delete(params.clientUserMessageId);
@@ -1060,6 +1218,13 @@ class TuiApp implements App {
       this.restoreDraft(text);
       this.flash(`插话失败：${messageOf(error)}`);
     }
+  }
+
+  /** Drops exactly the attachments the confirmed message carried; newer pastes survive. */
+  private clearSentAttachments(attachments: readonly ImageAttachment[] | undefined): void {
+    if (attachments === undefined || attachments.length === 0) return;
+    for (const attachment of attachments) this.attachments.remove(attachment.id);
+    this.requestRender();
   }
 
   /** Sends the queue head now (manual resume from the paused preview). */
@@ -1079,7 +1244,7 @@ class TuiApp implements App {
     const item = this.queue.shift();
     if (item === undefined) return;
     this.queue.resume();
-    void this.startTurn(item.text, { queueItem: item });
+    void this.startTurn(item.text, { queueItem: item, images: item.images });
   }
 
   private restoreDraft(text: string): void {
@@ -1414,6 +1579,9 @@ class TuiApp implements App {
       scroll: () => this.scroll,
       requestRender: () => this.requestRender(),
       toast: (message) => this.flash(message),
+      openImageViewer: (source) => this.openImageViewer(source),
+      openOriginalImage: (path) => this.openOriginalImage(path),
+      forceImageFallback: this.forceImageFallback,
     });
     this.historyTimeline = timeline;
     this.timeline.addChild(timeline);
@@ -1574,6 +1742,7 @@ class TuiApp implements App {
     this.footer.invalidate();
     this.editor.invalidate();
     this.queuePreview.invalidate();
+    this.imageViewerInstance?.invalidate();
     this.invalidateTimeline();
     this.requestRender();
   }
@@ -1608,6 +1777,41 @@ class TuiApp implements App {
   }
 
   // ── full-view overlay ─────────────────────────────────────────────────────
+
+  /** Large image overlay; closing re-renders the inline placement underneath. */
+  private openImageViewer(source: ImageViewerSource): void {
+    if (this.imageViewerOverlay !== undefined) return;
+    const height = Math.max(6, Math.floor((this.options.terminal.rows || 24) * 0.85));
+    const viewer = new ImageViewerOverlay({
+      source,
+      theme: this.themeManager.theme as Theme,
+      height,
+      onClose: () => this.closeImageViewer(),
+      openOriginal: (path) => this.openOriginalImage(path),
+      ...(this.forceImageFallback ? { forceFallback: true } : {}),
+    });
+    this.imageViewerInstance = viewer;
+    this.imageViewerOverlay = this.tui.showOverlay(viewer, {
+      width: "90%",
+      maxHeight: "85%",
+      anchor: "center",
+      margin: 1,
+    });
+    this.requestRender();
+  }
+
+  private closeImageViewer(): void {
+    const overlay = this.imageViewerOverlay;
+    this.imageViewerOverlay = undefined;
+    this.imageViewerInstance = undefined;
+    overlay?.hide();
+    this.tui.setFocus(this.editor);
+    this.requestRender();
+  }
+
+  private openOriginalImage(path: string): void {
+    if (!openLocalFile(path)) this.flash("无法用系统查看器打开该图片（仅支持本地绝对路径）");
+  }
 
   private openFullView(document: FullViewDocument): void {
     if (this.fullViewOverlay !== undefined) return;
@@ -1727,7 +1931,10 @@ function streamItemRaw(item: StreamItem): Readonly<Record<string, unknown>> | un
       type: "userMessage",
       id: item.id,
       clientId: item.clientId ?? null,
-      content: [{ type: "text", text: item.text, text_elements: [] }],
+      content: [
+        ...(item.text === "" ? [] : [{ type: "text", text: item.text, text_elements: [] }]),
+        ...(item.images ?? []).map((path) => ({ type: "localImage", path })),
+      ],
     };
   }
   if (item.kind === "agent-message") {

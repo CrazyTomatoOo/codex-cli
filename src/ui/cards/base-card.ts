@@ -50,6 +50,8 @@ export interface CardContext {
   selectedId: string | null;
   requestRender(): void;
   openFullView(document: FullViewDocument): void;
+  /** Live terminal height; image budgets use half of it. Default 24 for standalone cards. */
+  viewportRows(): number;
 }
 
 export interface CardContextOptions {
@@ -61,6 +63,7 @@ export interface CardContextOptions {
   readonly selectedId?: string | null;
   readonly requestRender?: () => void;
   readonly openFullView?: (document: FullViewDocument) => void;
+  readonly viewportRows?: () => number;
 }
 
 /** Standalone context for tests and for cards rendered before the app wires itself in. */
@@ -74,6 +77,7 @@ export function createCardContext(options: CardContextOptions = {}): CardContext
     selectedId: options.selectedId ?? null,
     requestRender: options.requestRender ?? (() => {}),
     openFullView: options.openFullView ?? (() => {}),
+    viewportRows: options.viewportRows ?? (() => 24),
   };
 }
 
@@ -127,6 +131,14 @@ export abstract class BaseCard implements Component {
 
   /** ANSI-free raw content for search/export. */
   abstract plainText(): string;
+
+  /**
+   * The shared searchable-text contract (`search-and-export.md`): ANSI-free metadata that a
+   * later full-card search/export slice can index without touching card internals.
+   */
+  getSearchableText(): string {
+    return this.plainText();
+  }
 
   /** Async variant used when a running buffer has spilled to disk. */
   readPlainText(): Promise<string> {
