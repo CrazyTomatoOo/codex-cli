@@ -22,7 +22,7 @@ import { CommandCard, type CommandStatus } from "./cards/command.js";
 import { ErrorCard } from "./cards/error.js";
 import { McpCard } from "./cards/mcp.js";
 import { NoticeCard } from "./cards/notice-line.js";
-import { PlanTextCard } from "./cards/plan.js";
+import { PlanCard, PlanTextCard } from "./cards/plan.js";
 import { ReasoningCard } from "./cards/reasoning.js";
 import { UserMessageCard } from "./cards/user-message.js";
 import { WebSearchCard } from "./cards/web-search.js";
@@ -266,6 +266,15 @@ class HistoryTurnView implements Component {
   constructor(turn: SessionTurn, context: CardContext) {
     const views: Component[] = [];
     for (const item of turn.items) views.push(...createHistoryItemViews(turn, item, context));
+
+    if (turn.plan !== null && turn.plan.length > 0) {
+      const planCard = new PlanCard({ id: `plan-${turn.id}`, context });
+      planCard.setPlan({
+        steps: turn.plan.map((step) => ({ step: step.step, status: step.status })),
+        explanation: null,
+      });
+      views.push(planCard);
+    }
 
     if (turn.status === "failed") {
       views.push(
