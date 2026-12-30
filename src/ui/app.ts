@@ -244,6 +244,7 @@ class TuiApp implements App {
   private searchInputInstance: SearchInputOverlay | undefined;
   private searchResultOverlay: OverlayHandle | undefined;
   private searchResultInstance: SearchResultOverlay | undefined;
+  private searchHintActive = false;
   private lastFullSearch: FullSearchResult | undefined;
   private searchIndex = -1;
   private searchLoading = false;
@@ -297,9 +298,10 @@ class TuiApp implements App {
       ...createSearchStyles(() => this.themeManager.theme),
     });
     this.altSearch = createBuiltInSearchBridge(this.tui, {
+      // One dim, non-modal line in the footer: the built-in search only sees rendered rows.
       onOpen: () => {
-        this.flash(SEARCH_SCOPE_HINT);
-        this.requestRender();
+        this.searchHintActive = true;
+        this.updateFooter({ transient: dim(SEARCH_SCOPE_HINT) });
       },
     });
 
@@ -476,6 +478,10 @@ class TuiApp implements App {
       }
       if (!matchesKey(data, "ctrl+c")) this.lastCtrlCAt = undefined;
       return undefined;
+    }
+    if (this.searchHintActive && !this.altSearch.isOpen()) {
+      this.searchHintActive = false;
+      if (this.transient === null) this.updateFooter({ transient: null });
     }
     if (matchesKey(data, "f5")) {
       this.cycleDensity();

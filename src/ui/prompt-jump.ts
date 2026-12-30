@@ -46,6 +46,14 @@ export function findPromptJumpTarget(
   return rows.find((row) => row > from);
 }
 
+/**
+ * Help-panel copy for the prompt-jump keys (`keybindings-and-commands.md` §4.1): the primary
+ * chord avoids macOS Mission Control, which swallows `Ctrl+↑`/`Ctrl+↓` by default. Ticket #27
+ * renders the panel; this string is the shared source for that row.
+ */
+export const PROMPT_JUMP_HELP =
+  "Ctrl+Shift+↑ / Ctrl+Shift+↓ 跳到上一条 / 下一条你的消息（macOS Mission Control 常截获 Ctrl+↑/↓，故主标 Shift 组合）";
+
 /** Convenience for a freshly rendered transcript: `OSC133_PROMPT_START` is the only marker. */
 export function isPromptStart(line: string): boolean {
   return line.startsWith(OSC133_PROMPT_START);

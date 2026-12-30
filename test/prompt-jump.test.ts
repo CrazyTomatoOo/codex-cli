@@ -5,7 +5,7 @@ import { Container, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui
 
 import { OSC133_PROMPT_START, dim } from "../src/render/styles.js";
 import { UserMessageCard } from "../src/ui/cards/user-message.js";
-import { findPromptJumpTarget, promptRows } from "../src/ui/prompt-jump.js";
+import { PROMPT_JUMP_HELP, findPromptJumpTarget, promptRows } from "../src/ui/prompt-jump.js";
 
 /** `^\x1b]133;A(?:\x07|\x1b\\)` — the exact expression pi-tui's prompt jump scans with. */
 const PROMPT_START = /^\x1b\]133;A(?:\x07|\x1b\\)/;
@@ -67,6 +67,13 @@ describe("OSC 133 prompt markers on rendered user messages", () => {
       assert.equal(lines[row]?.startsWith(OSC133_PROMPT_START), true);
     }
     assert.equal(promptRows(lines).length, 3);
+  });
+});
+
+describe("prompt jump help copy", () => {
+  it("names the Shift chords first and explains the Mission Control caveat", () => {
+    assert.match(PROMPT_JUMP_HELP, /^Ctrl\+Shift\+↑ \/ Ctrl\+Shift\+↓/);
+    assert.match(PROMPT_JUMP_HELP, /Mission Control/);
   });
 });
 

@@ -233,6 +233,9 @@ export class SessionStore {
   replaceHistory(turns: readonly unknown[], nextCursor: string | null): void {
     this.turnList.length = 0;
     this.turnsById.clear();
+    // A new session/page invalidates any export-only history loaded for the previous one.
+    this.exportTurnList.length = 0;
+    this.exportTurnsById.clear();
     this.itemIndex.clear();
     for (const turn of turns) this.upsertTurnRecord(turn);
     this.nextCursorValue = nextCursor;
