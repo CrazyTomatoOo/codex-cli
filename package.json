@@ -1,0 +1,39 @@
+{
+  "name": "codex-tui",
+  "version": "0.0.1",
+  "description": "High-information-density Codex TUI built on pi-tui",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "codex-tui": "./dist/cli.js"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --import tsx --test test/*.test.ts",
+    "test:pty": "node --import tsx --test test/pty-smoke.test.ts",
+    "protocol:generate": "node scripts/generate-protocol.mjs",
+    "dev": "tsx src/cli.ts"
+  },
+  "dependencies": {
+    "@earendil-works/pi-tui": "^1.12.0",
+    "@silvia-odwyer/photon-node": "^0.3.4",
+    "diff": "^8.0.2",
+    "highlight.js": "^11.11.1",
+    "lovely-mermaid": "^0.3.3",
+    "pngjs": "^7.0.0",
+    "smol-toml": "^1.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.1",
+    "@types/pngjs": "^6.0.5",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3"
+  }
+}
