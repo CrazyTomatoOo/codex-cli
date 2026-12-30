@@ -62,7 +62,7 @@
 
 ## 6. 单卡片交互、全文阅读器与复制
 
-- **展开/收起**：点击眉栏任意位置（或卡片获得键盘焦点后按 `Enter`；键盘 `Tab`/`Shift+Tab`/`↑`/`↓` 在卡片间移动选中）切换展开/收起并写入手动固定态。提供全部展开/全部收起命令与入口。
+- **展开/收起**：鼠标点击眉栏任意位置切换展开/收起并写入手动固定态；键盘默认焦点在 `Editor`（`Tab` 保留给输入补全），按 `Ctrl+O` 进入卡片选择态后用 `↑`/`k`、`↓`/`j`/`Tab` 移动选中，`Enter`/`Space` 展开收起，`Esc` 或 `Ctrl+O` 退出选卡态回输入框。提供 `/expand-all`、`/collapse-all`、`/reset-pins` 命令与入口（完整键位见 [`keybindings-and-commands.md`](./keybindings-and-commands.md)）。
 - **全文查看器（Full-view Overlay）**：眉栏右侧固定 `[全文]` 按钮，打开宽 92%、高 85% 的大 Overlay 阅读器；根组件自切片窗口（因 pi-tui Overlay 内 `ScrollView` 不滚动），支持 `↑`/`↓`/`PgUp`/`PgDn` 滚动、`←`/`→` 横向平移、`m` 切换软换行/单行横滚、`q`/`Esc` 关闭。直接绑定卡片数据源（运行中的命令输出实时追加；超长已落临时文件的输出按窗口读回；diff 渲染完整高亮版本）。关闭弹窗须幂等兼容 `serverRequest/resolved`。
 - **复制**：眉栏 `[复制]` 动作复制**纯文本原始内容**（命令输出、patch 原文、Markdown 原文等，不带 ANSI 颜色码），经 pi-tui 剪贴板/OSC 52 机制写入后显示 toast（如 `已复制 1.2 KB 到剪贴板`）。鼠标拖选划词仍由 `TuiAltScreen` 原生处理（click 与 drag 区分）。
 - **附件 Chip 栏（Editor 上方固定区域）**：无附件时占 0 行完全收起；有附件时固定 1 行（微暗底色小块 chip，不套大边框，显示文件名与像素尺寸），附件过多或超宽时在行尾折叠为 `+N 个附件`，绝不无限换行挤压输入框。chip 只存结构化附件状态，不往 Editor 插临时路径。
@@ -89,6 +89,8 @@
   [notifications]
   desktop = true               # 桌面通知开关（断连熔断与后台审批提醒，见 reconnect-and-retry.md）
   ```
+
+  自定义快捷键放在顶层 `[keybindings]` 表（键名含 `.` 需加引号，值为键字符串、字符串数组或 `[]` 禁用），具体见 [`keybindings-and-commands.md`](./keybindings-and-commands.md) 第 6 节。
 
 - **内置与自定义主题**：
   - 首版内置三套暗色主题：`tokyo`（TokyoNight 蓝调）、`graphite`（暖炭灰，暖橙 accent）、`ocean`（高对比深海青调）。

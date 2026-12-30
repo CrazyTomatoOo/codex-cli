@@ -120,16 +120,8 @@
 
 ## 5. 按键优先级层级（无弹窗与弹窗、中断与退出）
 
-从高到低判定：
+> **全局权威索引**：完整的 `Esc` / `Ctrl+C` 优先级树（包含鼠标选区文本复制优先、卡片选择态 Esc/Ctrl+C、内建搜索浮层 Esc/Ctrl+C 与 Editor 各分支）统一以 [`keybindings-and-commands.md`](./keybindings-and-commands.md) 第 3 节为唯一权威实现顺序。本节仅补充本票负责的弹窗内部细节与不变原则：
 
-1. **有模态弹窗（审批/提问/elicit/全文阅读器）**：
-   - 弹窗按键规则优先；`Esc` 按弹窗语义处理（审批在预览态 = `decline`、命令/diff 全文展开态 = 先退回预览态；提问 = 跳过回空；elicit = `decline`；阅读器 = 关闭）。
-   - 弹窗内按 `Ctrl+C` **等效该弹窗的 `Esc`**（最小否定或关闭阅读器），绝不直接退出 TUI。
-2. **无弹窗按 `Esc`**：
-   - Editor 的补全/选择菜单打开 → 先关闭菜单（消费事件）。
-   - Editor 有文字 → **只清空 Editor 文字**（保留 Chip 附件），**不中断运行中的 Turn**。
-   - Editor 为空且有 `activeTurnId` → 发 `turn/interrupt`（1.5 秒本地防抖；忽略 `-32600 no active turn` 错误，Footer 短暂提示「正在中断…」）。
-   - Editor 为空且无活跃 Turn → 无操作。
-3. **无弹窗按 `Ctrl+C`**：
-   - 有 `activeTurnId`（运行中）→ 发 `turn/interrupt` 中断当前 Turn（同防抖与 `-32600` 忽略规则）。
-   - 无活跃 Turn（空闲）→ 第一次按仅显示 toast/状态提示 `再按一次 Ctrl+C 退出`（2 秒窗口内第二次按才执行退出与关闭子进程流程）；`/quit` 与退出按钮任何时候均可直接退出。
+- **不变原则 1（弹窗内 `Esc` 与 `Ctrl+C`）**：任何模态弹窗内按 `Esc` 或 `Ctrl+C` 只做最小否定（审批预览态 `decline`、审批 `v` 全态先退回预览、提问回 `{ answers: {} }`、elicit 回 `decline`、选择器取消、阅读器关闭），**绝不直接退出 TUI**（全局第 1 层：若存在鼠标活动选区文字，则 Ctrl+C 优先复制选区）。`cancel` 永不绑定到 `Esc` 或单字母直发键。
+- **不变原则 2（无弹窗中断与退出）**：无弹窗时运行中按 `Ctrl+C` 中断当前 `activeTurnId`（`Esc` 在「非选卡态、无补全菜单、输入框文字已为空」时中断当前 Turn）；空闲时 `Ctrl+C` 2 秒内双击才退出。中断触发后按第 3 节给挂起弹窗加「正在中断…」遮罩等待 `serverRequest/resolved`。
+- **不变原则 3（卡片选择态）**：`cardMode` 下 `Esc`/`Ctrl+C` 只退出选卡态回 `Editor`，不清输入草稿也不中断 Turn（除非已经退回 Editor 态后再按 Esc/Ctrl+C 才走后续层级）。
