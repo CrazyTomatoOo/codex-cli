@@ -1,4 +1,6 @@
-import type { Component } from "@earendil-works/pi-tui";
+import { truncateToWidth, type Component } from "@earendil-works/pi-tui";
+
+import { dim } from "../../render/styles.js";
 
 /** The slice of pi-tui's `Markdown` this card drives. */
 export interface MarkdownSink {
@@ -24,6 +26,7 @@ export class AssistantMarkdownCard implements Component {
   private readonly markdown: MarkdownSink;
   private readonly requestRender: () => void;
   private current = "";
+  private interrupted = false;
 
   constructor(options: AssistantMarkdownCardOptions) {
     this.markdown = options.markdown;
@@ -54,7 +57,16 @@ export class AssistantMarkdownCard implements Component {
     this.requestRender();
   }
 
+  /** Freezes an unfinished card as interrupted (`turn/completed` status `interrupted`). */
+  markInterrupted(): void {
+    if (this.interrupted) return;
+    this.interrupted = true;
+    this.requestRender();
+  }
+
   render(width: number): readonly string[] {
-    return this.markdown.render(width);
+    const lines = this.markdown.render(width);
+    if (!this.interrupted) return lines;
+    return [...lines, truncateToWidth(dim("（已中断）"), width, "", true)];
   }
 }

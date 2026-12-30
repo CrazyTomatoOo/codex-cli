@@ -2,9 +2,13 @@ import type {
   BackendClient,
   BackendEvent,
   BackendEventListener,
+  StartTurnInput,
+  SteerTurnInput,
   ThreadStartInfo,
   ThreadSwitchOptions,
 } from "../../src/backend/backend.js";
+
+export type WireSteerInput = SteerTurnInput & { threadId: string };
 
 export const FAKE_THREAD: ThreadStartInfo = {
   threadId: "01a2c761-9004-7892-bd68-22997978cdaa",
@@ -23,13 +27,20 @@ export const FAKE_THREAD: ThreadStartInfo = {
 export class FakeBackend implements BackendClient {
   readonly logPath = "/tmp/fake-codex/app-server.log";
   readonly threadInfo: ThreadStartInfo;
-  readonly turns: { text: string }[] = [];
+  readonly turns: StartTurnInput[] = [];
+  /** Recorded as the wire params the real backend would send, including `threadId`. */
+  readonly steers: WireSteerInput[] = [];
   readonly interrupted: string[] = [];
   readonly order: string[] | undefined;
 
   startThreadCalls = 0;
   shutdownCalls = 0;
   startTurnError: Error | undefined;
+  /** Test hook for deferred/failed starts; records the call before invoking. */
+  startTurnHandler: ((input: StartTurnInput) => Promise<{ turnId: string }>) | undefined;
+  steerError: Error | undefined;
+  /** Test hook for deferred/failed steers; records the wire call before invoking. */
+  steerHandler: ((input: WireSteerInput) => Promise<{ turnId: string }>) | undefined;
   interruptError: Error | undefined;
   resumeError: Error | undefined;
   forkError: Error | undefined;
@@ -69,11 +80,20 @@ export class FakeBackend implements BackendClient {
     return Promise.resolve(this.infoFor(forkedId));
   }
 
-  startTurn(input: { text: string }): Promise<{ turnId: string }> {
+  startTurn(input: StartTurnInput): Promise<{ turnId: string }> {
+    this.turns.push(input);
+    if (this.startTurnHandler) return this.startTurnHandler(input);
     if (this.startTurnError) return Promise.reject(this.startTurnError);
-    this.turns.push({ text: input.text });
     this.turnCounter += 1;
     return Promise.resolve({ turnId: `turn-${this.turnCounter}` });
+  }
+
+  steerTurn(input: SteerTurnInput): Promise<{ turnId: string }> {
+    const wire = { threadId: this.threadInfo.threadId, ...input };
+    this.steers.push(wire);
+    if (this.steerHandler) return this.steerHandler(wire);
+    if (this.steerError) return Promise.reject(this.steerError);
+    return Promise.resolve({ turnId: input.expectedTurnId });
   }
 
   interruptTurn(turnId: string): Promise<void> {

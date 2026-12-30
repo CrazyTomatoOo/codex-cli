@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import {
   Container,
   Editor,
@@ -15,19 +17,32 @@ import {
   type TuiInputListener,
 } from "@earendil-works/pi-tui";
 
-import type { BackendClient, BackendEvent, StreamItem, ThreadStartInfo } from "../backend/backend.js";
+import type {
+  BackendClient,
+  BackendEvent,
+  SteerTurnInput,
+  StreamItem,
+  ThreadStartInfo,
+} from "../backend/backend.js";
 import { HistoryPager, type RestoreOutcome } from "../backend/history-pager.js";
-import { SessionStore } from "../backend/session-store.js";
+import { InputQueue, type QueuedInput } from "../backend/input-queue.js";
+import { isExpectedTurnMismatchError, isNoActiveTurnError, isNotSteerableError } from "../backend/request-errors.js";
+import { SessionStore, type SessionNotice } from "../backend/session-store.js";
+import { TurnTracker } from "../backend/turn-tracker.js";
+import { buildUserInput } from "../backend/user-input.js";
 import { type Clock, systemClock, type TimerId } from "../clock.js";
 import { createMarkdownTheme } from "../render/markdown-theme.js";
 import { type Palette, defaultPalette, dim } from "../render/styles.js";
 import { AssistantMarkdownCard } from "./cards/assistant-markdown.js";
 import { NoticeCard } from "./cards/notice-line.js";
+import { TurnErrorCard } from "./cards/turn-error.js";
 import { UserMessageCard } from "./cards/user-message.js";
 import { Footer, type DensityPreset, type FooterActivity } from "./footer.js";
 import { HistoryTimeline } from "./history-timeline.js";
+import { InterruptGate, routeGlobalKey } from "./key-routing.js";
 import { ConflictDialog, type ConflictChoice, type ConflictVariant } from "./overlays/conflict-dialog.js";
 import { SessionPicker } from "./overlays/session-picker.js";
+import { QueuePreviewBar } from "./queue-preview.js";
 import { ReadOnlyBanner } from "./read-only-banner.js";
 import { findSlashCommand, isQuitCommand, parseSlashCommand } from "./slash-commands.js";
 
@@ -93,6 +108,8 @@ class TuiApp implements App {
   private readonly doubleCtrlWindowMs: number;
   private readonly tui: TuiAltScreen;
   private readonly editor: Editor;
+  private readonly queue = new InputQueue();
+  private readonly queuePreview: QueuePreviewBar;
   private readonly footer: Footer;
   private readonly timeline = new Container();
   private readonly scroll: ScrollView;
@@ -105,14 +122,17 @@ class TuiApp implements App {
   private readonly readOnlyBanner: ReadOnlyBanner;
   private readonly userItems = new Set<string>();
   private readonly agentCards = new Map<string, AssistantMarkdownCard>();
+  private readonly inProgressItems = new Set<string>();
+  private readonly turns = new TurnTracker();
+  private readonly pendingSteerCards = new Map<string, UserMessageCard>();
   private currentThread: ThreadStartInfo;
   private historyTimeline: HistoryTimeline | undefined;
   private readOnly = false;
   private pickerOverlay: OverlayHandle | undefined;
   private conflictOverlay: OverlayHandle | undefined;
   private switchingSession = false;
-  private activeTurnId: string | null = null;
   private lastCtrlCAt: number | undefined;
+  private readonly interruptGate: InterruptGate;
   private spinnerTimer: TimerId | undefined;
   private spinnerIndex = 0;
   private transient: string | null = null;
@@ -124,6 +144,7 @@ class TuiApp implements App {
     this.clock = options.clock ?? systemClock;
     this.palette = options.palette ?? defaultPalette;
     this.doubleCtrlWindowMs = options.doubleCtrlCWindowMs ?? 2_000;
+    this.interruptGate = new InterruptGate(this.clock);
 
     const info = options.threadInfo;
     this.currentThread = info;
@@ -140,6 +161,20 @@ class TuiApp implements App {
 
     this.editor = new Editor(this.tui, buildEditorTheme(this.palette), { paddingX: 1 });
     this.editor.onSubmit = (text) => this.handleSubmit(text);
+    this.queuePreview = new QueuePreviewBar({
+      queue: this.queue,
+      palette: this.palette,
+      requestRender: () => this.requestRender(),
+      onCancelFirst: () => {
+        this.queue.removeFirst();
+      },
+      onClear: () => {
+        this.queue.clear();
+      },
+      onSend: () => {
+        this.sendQueuedNow();
+      },
+    });
 
     this.footer = new Footer(
       {
@@ -166,6 +201,7 @@ class TuiApp implements App {
       [
         { component: this.scroll, basis: "auto", grow: 1 },
         { component: this.readOnlyBanner, basis: "auto", shrink: 0 },
+        { component: this.queuePreview, basis: "auto", shrink: 0 },
         { component: new Spacer(1), basis: "auto", shrink: 0 },
         { component: this.editor, basis: "auto", shrink: 0 },
         { component: this.footer, basis: "auto", shrink: 0 },
@@ -213,12 +249,28 @@ class TuiApp implements App {
 
   /** Runs before focus forwarding, so Ctrl+C never reaches the Editor. */
   private readonly handleInput: TuiInputListener = (data) => {
-    if (matchesKey(data, "ctrl+c")) {
-      this.handleCtrlC();
-      return { consume: true };
+    // Modal priority (#21 owns the full tree): while an overlay/picker holds focus, Esc and
+    // Ctrl+C belong to that component's minimum-negative rule, not to the global slice.
+    if (this.tui.hasOverlay()) {
+      if (!matchesKey(data, "ctrl+c")) this.lastCtrlCAt = undefined;
+      return undefined;
     }
-    // Any other key breaks the "two consecutive presses" reading of the exit gesture.
-    this.lastCtrlCAt = undefined;
+    const result = routeGlobalKey(data, {
+      activeTurnId: this.turns.activeTurnId,
+      editorText: () => this.editor.getExpandedText().trim(),
+      clearEditorText: () => {
+        // Esc with text only clears the text: attachments (Chip bar, ticket #19) stay.
+        this.editor.setText("");
+        this.requestRender();
+      },
+      isAutocompleteOpen: () => this.editor.isShowingAutocomplete(),
+      interruptActiveTurn: () => this.interruptActiveTurn(),
+      queueInput: () => this.handleQueueKey(),
+      idleCtrlC: () => this.handleIdleCtrlC(),
+    });
+
+    // Any key other than Ctrl+C breaks the "two consecutive presses" reading of the exit.
+    if (!matchesKey(data, "ctrl+c")) this.lastCtrlCAt = undefined;
     // Scrolling is handled by pi-tui's viewport listener; check after the event dispatch so
     // an upward wheel/page key can prefetch older history at the new scroll position.
     if (this.historyTimeline !== undefined) {
@@ -226,29 +278,25 @@ class TuiApp implements App {
         if (!this.shuttingDown) this.historyTimeline?.maybePrefetch(this.scroll.scrollTop);
       });
     }
-    return undefined;
+    return result;
   };
 
-  private handleCtrlC(): void {
-    const now = this.clock.now();
-    const isDouble = this.lastCtrlCAt !== undefined && now - this.lastCtrlCAt <= this.doubleCtrlWindowMs;
-
-    if (this.activeTurnId !== null) {
-      // While a Turn runs, the first press asks the server to interrupt; a second press
-      // within the window is the escape hatch that always works.
-      if (isDouble) {
-        this.lastCtrlCAt = undefined;
-        this.requestShutdown(0, "ctrl-c-force");
-        return;
-      }
-      this.lastCtrlCAt = now;
-      const turnId = this.activeTurnId;
-      this.flash("正在中断当前 Turn…（再按一次 Ctrl+C 强制退出）");
-      void this.options.backend.interruptTurn(turnId).catch(() => {
-        // Interrupt failure is surfaced by the turn's own terminal status; never fatal.
-      });
+  private handleQueueKey(): void {
+    if (this.readOnly) {
+      this.flash("只读模式不可发送消息（可输入 /resume 切换或 /fork 分叉）");
       return;
     }
+    const text = this.editor.getExpandedText().trim();
+    if (text === "") return;
+    this.queue.enqueue({ text });
+    this.editor.setText("");
+    this.requestRender();
+    this.flash(`已加入待发队列（${this.queue.size} 条）`);
+  }
+
+  private handleIdleCtrlC(): void {
+    const now = this.clock.now();
+    const isDouble = this.lastCtrlCAt !== undefined && now - this.lastCtrlCAt <= this.doubleCtrlWindowMs;
 
     if (isDouble) {
       this.lastCtrlCAt = undefined;
@@ -257,6 +305,20 @@ class TuiApp implements App {
     }
     this.lastCtrlCAt = now;
     this.flash("再按一次 Ctrl+C 退出");
+  }
+
+  /** The shared interrupt path for Esc (empty Editor) and Ctrl+C while a Turn runs. */
+  private interruptActiveTurn(): void {
+    const turnId = this.turns.activeTurnId;
+    if (turnId === null) return;
+    if (!this.interruptGate.shouldTrigger()) return;
+
+    this.flash("正在中断当前 Turn…");
+    void this.options.backend.interruptTurn(turnId).catch((error: unknown) => {
+      // `-32600 no active turn to interrupt` means the turn already settled: not an error.
+      if (isNoActiveTurnError(error)) return;
+      this.flash(`中断失败：${messageOf(error)}`);
+    });
   }
 
   private handleSubmit(raw: string): void {
@@ -274,12 +336,12 @@ class TuiApp implements App {
       return;
     }
 
-    if (this.activeTurnId !== null) {
-      this.flash("当前 Turn 运行中，请稍候（排队输入由后续票据提供）");
+    if (this.turns.isRunning) {
+      this.steer(text);
       return;
     }
 
-    this.startTurn(text);
+    void this.startTurn(text);
   }
 
   private handleSlashCommand(text: string): void {
@@ -355,17 +417,67 @@ class TuiApp implements App {
         this.handleDelta(event.itemId, event.delta);
         return;
       case "warning":
-        this.appendNotice(`⚠ ${event.message}`, this.palette.warn);
+        this.recordAndRenderNotice("warning", { message: event.message });
         return;
       case "error":
-        if (event.willRetry) {
-          this.transient = `⚠ ${event.message}`;
-          this.updateFooter({ transient: this.transient });
-        } else {
-          this.appendNotice(`✗ ${event.message}`, this.palette.error);
-        }
+        // The terminal `turn/completed (failed)` frame owns the red card; until it lands,
+        // keep one amber line instead of duplicating the same failure in two places.
+        this.recordAndRenderNotice("error", { error: { message: event.message }, willRetry: event.willRetry });
         return;
       case "thread-status":
+        return;
+      case "thread-compacted":
+        this.recordAndRenderNotice("thread/compacted", { threadId: event.threadId, turnId: event.turnId });
+        return;
+      case "reasoning-summary-part-added":
+        this.applyToSession("item/reasoning/summaryPartAdded", {
+          threadId: event.threadId,
+          turnId: event.turnId,
+          itemId: event.itemId,
+          summaryIndex: event.summaryIndex,
+        });
+        return;
+      case "reasoning-summary-delta":
+        this.applyToSession("item/reasoning/summaryTextDelta", {
+          threadId: event.threadId,
+          turnId: event.turnId,
+          itemId: event.itemId,
+          summaryIndex: event.summaryIndex,
+          delta: event.delta,
+        });
+        return;
+      case "reasoning-text-delta":
+        this.applyToSession("item/reasoning/textDelta", {
+          threadId: event.threadId,
+          turnId: event.turnId,
+          itemId: event.itemId,
+          contentIndex: event.contentIndex,
+          delta: event.delta,
+        });
+        return;
+      case "command-output-delta":
+        this.applyToSession("item/commandExecution/outputDelta", {
+          threadId: event.threadId,
+          turnId: event.turnId,
+          itemId: event.itemId,
+          delta: event.delta,
+        });
+        return;
+      case "file-change-patch-updated":
+        this.applyToSession("item/fileChange/patchUpdated", {
+          threadId: event.threadId,
+          turnId: event.turnId,
+          itemId: event.itemId,
+          changes: event.changes,
+        });
+        return;
+      case "plan-updated":
+        this.applyToSession("turn/plan/updated", {
+          threadId: event.threadId,
+          turnId: event.turnId,
+          explanation: event.explanation,
+          plan: event.plan,
+        });
         return;
       case "backend-exited":
         this.handleBackendExited(event.expected, event.code, event.signal);
@@ -374,21 +486,60 @@ class TuiApp implements App {
   }
 
   private handleTurnCompleted(event: Extract<BackendEvent, { type: "turn-completed" }>): void {
-    if (this.activeTurnId === event.turnId) this.activeTurnId = null;
-    if (this.activeTurnId === null) this.stopSpinner();
+    if (!this.turns.noteCompleted(event.turnId)) return;
     this.transient = null;
-    this.updateFooter({ activity: this.activeTurnId === null ? "idle" : "running", transient: null });
 
     if (event.status === "interrupted") {
+      for (const itemId of this.inProgressItems) this.agentCards.get(itemId)?.markInterrupted();
+      this.inProgressItems.clear();
+      this.stopSpinner();
+      this.updateFooter({ activity: "idle", transient: null });
+      this.queue.pause("interrupted");
       this.appendNotice("— Turn 已中断 —", dim);
     } else if (event.status === "failed") {
-      this.appendNotice(`✗ Turn 失败 · ${event.errorMessage ?? "未知错误"}`, this.palette.error);
+      this.inProgressItems.clear();
+      this.stopSpinner();
+      this.updateFooter({ activity: "idle", transient: null });
+      this.queue.pause("failed");
+      const details: string[] = [];
+      if (event.errorDetails?.codexErrorInfo !== undefined) {
+        details.push(`codexErrorInfo: ${event.errorDetails.codexErrorInfo}`);
+      }
+      if (event.errorDetails?.additionalDetails !== undefined) {
+        details.push(`additionalDetails: ${event.errorDetails.additionalDetails}`);
+      }
+      this.appendToTimeline(
+        new TurnErrorCard({
+          message: `Turn 失败 · ${event.errorMessage ?? "未知错误"}`,
+          details,
+          palette: this.palette,
+          requestRender: () => this.requestRender(),
+          onRetry: () => this.flash("重试功能将在后续版本提供（ticket #25）"),
+        }),
+      );
+    } else {
+      this.inProgressItems.clear();
+      if (this.turns.activeTurnId === null) this.stopSpinner();
+      this.updateFooter({ activity: this.turns.activeTurnId === null ? "idle" : "running", transient: null });
+      // Never overlap two starts: a still-in-flight `turn/start` waits for its own completion.
+      if (this.queue.state === "running" && this.queue.size > 0 && !this.turns.isStarting) this.sendNextQueued();
     }
   }
 
   private handleItemStarted(item: StreamItem): void {
     switch (item.kind) {
       case "user-message": {
+        const clientId = item.clientId;
+        if (clientId !== undefined) {
+          const optimistic = this.pendingSteerCards.get(clientId);
+          if (optimistic !== undefined) {
+            optimistic.markSent();
+            this.pendingSteerCards.delete(clientId);
+            this.userItems.add(item.id);
+            this.requestRender();
+            return;
+          }
+        }
         if (this.userItems.has(item.id)) return;
         this.userItems.add(item.id);
         this.appendToTimeline(new UserMessageCard(item.text, { palette: this.palette }));
@@ -397,6 +548,7 @@ class TuiApp implements App {
       case "agent-message": {
         const card = this.ensureAgentCard(item.id);
         if (item.text !== "") card.setText(item.text);
+        this.inProgressItems.add(item.id);
         return;
       }
       case "other":
@@ -414,6 +566,7 @@ class TuiApp implements App {
       }
       case "agent-message":
         this.ensureAgentCard(item.id).setText(item.text);
+        this.inProgressItems.delete(item.id);
         return;
       case "other":
         return;
@@ -430,7 +583,8 @@ class TuiApp implements App {
 
   private handleBackendExited(expected: boolean, code: number | null, signal: string | null): void {
     this.stopSpinner();
-    this.activeTurnId = null;
+    this.inProgressItems.clear();
+    this.turns.reset();
     this.transient = null;
     const reason = signal === null ? `code=${String(code)}` : `signal=${signal}`;
     this.appendNotice(
@@ -465,29 +619,197 @@ class TuiApp implements App {
     this.requestRender();
   }
 
-  private startTurn(text: string): void {
+  /** Removes a component plus the blank line `appendToTimeline` inserted before it. */
+  private removeTimelineItem(component: Component): void {
+    const index = this.timeline.children.indexOf(component);
+    if (index < 0) return;
+    const previous = index > 0 ? this.timeline.children[index - 1] : undefined;
+    if (previous instanceof Spacer) this.timeline.removeChild(previous);
+    this.timeline.removeChild(component);
+    this.requestRender();
+  }
+
+  private async startTurn(
+    text: string,
+    options: { clientUserMessageId?: string; card?: UserMessageCard; queueItem?: QueuedInput } = {},
+  ): Promise<void> {
+    this.turns.beginStart();
     this.updateFooter({ activity: "running", transient: null });
     this.startSpinner();
 
-    void this.options.backend.startTurn({ text }).then(
-      ({ turnId }) => this.noteTurnStarted(turnId),
-      (error: unknown) => {
-        this.activeTurnId = null;
-        this.stopSpinner();
-        this.updateFooter({ activity: "idle" });
-        this.appendNotice(`✗ 发送失败：${messageOf(error)}`, this.palette.error);
-      },
-    );
+    try {
+      const { turnId } = await this.options.backend.startTurn({
+        text,
+        ...(options.clientUserMessageId === undefined ? {} : { clientUserMessageId: options.clientUserMessageId }),
+      });
+      this.turns.endStart();
+      this.noteTurnStarted(turnId);
+      options.card?.markSent();
+      this.scroll.scrollToEnd();
+    } catch (error) {
+      this.turns.endStart();
+      this.stopSpinner();
+      this.updateFooter({ activity: "idle" });
+      if (options.card !== undefined && options.clientUserMessageId !== undefined) {
+        this.pendingSteerCards.delete(options.clientUserMessageId);
+        this.removeTimelineItem(options.card);
+      }
+      if (options.queueItem !== undefined) {
+        this.queue.unshift(options.queueItem);
+        this.queue.pause("send-failed");
+        this.requestRender();
+        this.flash(`待发消息发送失败：${messageOf(error)}`);
+        return;
+      }
+      this.restoreDraft(text);
+      this.appendNotice(`✗ 发送失败：${messageOf(error)}`, this.palette.error);
+    }
   }
 
   private noteTurnStarted(turnId: string): void {
     if (this.shuttingDown) return;
-    if (this.activeTurnId === null) this.activeTurnId = turnId;
+    this.turns.noteStarted(turnId);
     this.updateFooter({ activity: "running", transient: null });
     this.startSpinner();
   }
 
-  /** Projects the typed slice of an item event into the session store (full fidelity is #18's). */
+  /** `turn/steer` for a running Turn; the source of truth for optimistic reconciliation. */
+  private steer(text: string): void {
+    if (this.readOnly) {
+      this.flash("只读模式不可发送消息（可输入 /resume 切换或 /fork 分叉）");
+      return;
+    }
+    const expectedTurnId = this.turns.activeTurnId;
+    if (expectedTurnId === null) {
+      void this.startTurn(text);
+      return;
+    }
+
+    const clientUserMessageId = randomUUID();
+    const card = new UserMessageCard(text, {
+      roleLabel: "你",
+      palette: this.palette,
+      steer: true,
+      sending: true,
+    });
+    this.pendingSteerCards.set(clientUserMessageId, card);
+    this.appendToTimeline(card);
+
+    void this.sendSteer({ expectedTurnId, clientUserMessageId, input: buildUserInput(text) }, card, text, true);
+  }
+
+  /** One `turn/steer` attempt; a stale `expectedTurnId` is retried exactly once. */
+  private async sendSteer(
+    params: SteerTurnInput,
+    card: UserMessageCard,
+    text: string,
+    mayRetry: boolean,
+  ): Promise<void> {
+    try {
+      await this.options.backend.steerTurn(params);
+      card.markSent();
+      this.requestRender();
+    } catch (error) {
+      const latest = this.turns.activeTurnId;
+      if (mayRetry && isExpectedTurnMismatchError(error) && latest !== null && latest !== params.expectedTurnId) {
+        await this.sendSteer({ ...params, expectedTurnId: latest }, card, text, false);
+        return;
+      }
+      if (isNotSteerableError(error)) {
+        this.pendingSteerCards.delete(params.clientUserMessageId);
+        this.removeTimelineItem(card);
+        this.queue.enqueue({ text });
+        this.requestRender();
+        this.flash("本轮不可插话，已转为本轮结束后发送");
+        return;
+      }
+      if (isNoActiveTurnError(error)) {
+        if (this.turns.isStarting) {
+          this.pendingSteerCards.delete(params.clientUserMessageId);
+          this.removeTimelineItem(card);
+          this.queue.enqueue({ text });
+          this.requestRender();
+          this.flash("当前 Turn 正在切换，已放入待发队列");
+          return;
+        }
+        this.turns.clearActive();
+        await this.startTurn(text, { clientUserMessageId: params.clientUserMessageId, card });
+        return;
+      }
+      this.pendingSteerCards.delete(params.clientUserMessageId);
+      this.removeTimelineItem(card);
+      this.restoreDraft(text);
+      this.flash(`插话失败：${messageOf(error)}`);
+    }
+  }
+
+  /** Sends the queue head now (manual resume from the paused preview). */
+  private sendQueuedNow(): void {
+    if (this.turns.isRunning || this.turns.isStarting) {
+      this.flash("当前 Turn 运行中，结束或中断后再发送待发消息");
+      return;
+    }
+    this.sendNextQueued();
+  }
+
+  private sendNextQueued(): void {
+    if (this.readOnly) {
+      this.flash("只读模式不可发送待发消息（可输入 /resume 切换或 /fork 分叉）");
+      return;
+    }
+    const item = this.queue.shift();
+    if (item === undefined) return;
+    this.queue.resume();
+    void this.startTurn(item.text, { queueItem: item });
+  }
+
+  private restoreDraft(text: string): void {
+    const current = this.editor.getText();
+    if (current.trim() === "") {
+      this.editor.setText(text);
+    } else {
+      this.editor.setText(`${text}\n${current}`);
+    }
+    this.requestRender();
+  }
+
+  /** Records one notification in the session store, then projects only its new notice(s). */
+  private recordAndRenderNotice(method: string, params: unknown): void {
+    const before = this.session.notices.length;
+    this.session.applyNotification(method, params);
+    for (const notice of this.session.notices.slice(before)) this.renderNotice(notice);
+  }
+
+  /**
+   * The single live rendering path for store notices (`lifecycle-and-resume.md` §5.1):
+   * warnings are amber lines, retry errors are the transient footer line (never a red card),
+   * and compaction is a dim divider. `turn/completed` end states stay event-driven because
+   * the store records them on the Turn itself.
+   */
+  private renderNotice(notice: SessionNotice): void {
+    switch (notice.kind) {
+      case "warning":
+        this.appendNotice(`⚠ ${notice.text}`, this.palette.warn);
+        return;
+      case "error":
+        this.transient = this.palette.warn(`⚠ ${notice.text}`);
+        this.updateFooter({ transient: this.transient });
+        return;
+      case "compaction":
+        this.appendNotice(`── ${notice.text} ──`, dim);
+        return;
+      case "info":
+        this.appendNotice(notice.text, dim);
+        return;
+    }
+  }
+
+  /** Feeds one delta notification to the store only when it belongs to a live Turn. */
+  private applyToSession(method: string, params: { threadId: string; turnId: string; [key: string]: unknown }): void {
+    if (this.session.getTurn(params.turnId) === undefined) return;
+    this.session.applyNotification(method, params);
+  }
+
   private projectLiveItem(
     event: Extract<BackendEvent, { type: "item-started" | "item-completed" }>,
     method: "item/started" | "item/completed",
@@ -499,7 +821,7 @@ class TuiApp implements App {
         ? { type: "userMessage", id: item.id, clientId: null, content: [{ type: "text", text: item.text, text_elements: [] }] }
         : item.kind === "agent-message"
           ? { type: "agentMessage", id: item.id, text: item.text }
-          : undefined;
+          : item.raw;
     if (raw === undefined) return;
     this.session.applyNotification(method, { threadId: event.threadId, turnId: event.turnId, item: raw });
   }
@@ -507,7 +829,7 @@ class TuiApp implements App {
   // ── sessions ──────────────────────────────────────────────────────────────
 
   private guardSessionSwitch(): boolean {
-    if (this.activeTurnId === null) return true;
+    if (this.turns.activeTurnId === null) return true;
     this.flash("请先等待当前 Turn 完成或中断后再切换会话");
     return false;
   }
@@ -739,8 +1061,11 @@ class TuiApp implements App {
     this.timeline.clear();
     this.userItems.clear();
     this.agentCards.clear();
+    this.inProgressItems.clear();
+    this.pendingSteerCards.clear();
+    this.queue.clear();
     this.historyTimeline = undefined;
-    this.activeTurnId = null;
+    this.turns.reset();
     this.stopSpinner();
     this.transient = null;
     this.requestRender();

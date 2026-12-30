@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import { CodexBackend, formatSandboxPolicy } from "../src/backend/codex-backend.js";
-import type { BackendEvent, ThreadStartInfo } from "../src/backend/backend.js";
+import { BackendRequestError, type BackendEvent, type ThreadStartInfo } from "../src/backend/backend.js";
 import { FakeTransport } from "./helpers/fake-transport.js";
 
 const CWD = "/tmp/codex-tui-work";
@@ -186,6 +186,60 @@ describe("CodexBackend turn lifecycle", () => {
     await assert.rejects(backend.startTurn({ text: "hi" }), /no thread/i);
   });
 
+  it("steers with the exact TurnSteerParams shape", async () => {
+    const { backend, transport, info } = await startedBackend();
+    const clientUserMessageId = "9b4a0f0a-3f6e-4f0a-9a65-0f7a5c2e21d4";
+
+    const steering = backend.steerTurn({
+      expectedTurnId: "turn-7",
+      clientUserMessageId,
+      input: [
+        { type: "text", text: "focus", text_elements: [] },
+        { type: "localImage", path: "/tmp/shot.png" },
+      ],
+    });
+
+    assert.deepEqual(transport.lastFrame(), {
+      id: 2,
+      method: "turn/steer",
+      params: {
+        threadId: info.threadId,
+        expectedTurnId: "turn-7",
+        clientUserMessageId,
+        input: [
+          { type: "text", text: "focus", text_elements: [] },
+          { type: "localImage", path: "/tmp/shot.png" },
+        ],
+      },
+    });
+
+    transport.server({ id: 2, result: { turnId: "turn-7" } });
+    assert.deepEqual(await steering, { turnId: "turn-7" });
+  });
+
+  it("maps a steer -32600 reply to a BackendRequestError with its code and data", async () => {
+    const { backend, transport } = await startedBackend();
+
+    const failing = backend.steerTurn({
+      expectedTurnId: "turn-7",
+      clientUserMessageId: "9b4a0f0a-3f6e-4f0a-9a65-0f7a5c2e21d4",
+      input: [{ type: "text", text: "focus", text_elements: [] }],
+    });
+    transport.server({
+      id: 2,
+      error: { code: -32600, message: "no active turn to steer", data: { reason: "noActiveTurn" } },
+    });
+
+    await assert.rejects(
+      failing,
+      (error: unknown) =>
+        error instanceof BackendRequestError &&
+        error.code === -32600 &&
+        error.message === "no active turn to steer" &&
+        (error.data as { reason?: string }).reason === "noActiveTurn",
+    );
+  });
+
   it("interrupts by thread and turn id and tolerates 'no active turn'", async () => {
     const { backend, transport, info } = await startedBackend();
 
@@ -322,13 +376,68 @@ describe("CodexBackend turn lifecycle", () => {
     ]);
   });
 
+  it("maps userMessage clientId, thread/compacted and failed-turn diagnostics", async () => {
+    const { transport, events, info } = await startedBackend();
+
+    transport.server({
+      method: "item/started",
+      params: {
+        threadId: info.threadId,
+        turnId: "turn-1",
+        item: {
+          type: "userMessage",
+          id: "user-1",
+          clientId: "9b4a0f0a-3f6e-4f0a-9a65-0f7a5c2e21d4",
+          content: [{ type: "text", text: "focus", text_elements: [] }],
+        },
+      },
+    });
+    transport.server({ method: "thread/compacted", params: { threadId: info.threadId, turnId: "turn-1" } });
+    transport.server({
+      method: "turn/completed",
+      params: {
+        threadId: info.threadId,
+        turn: {
+          id: "turn-1",
+          status: "failed",
+          items: [],
+          error: {
+            message: "401 Unauthorized",
+            codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 401 } },
+            additionalDetails: "request id: req_123",
+            misalignment: null,
+          },
+        },
+      },
+    });
+
+    assert.deepEqual(events, [
+      {
+        type: "item-started",
+        threadId: info.threadId,
+        turnId: "turn-1",
+        item: { kind: "user-message", id: "user-1", text: "focus", clientId: "9b4a0f0a-3f6e-4f0a-9a65-0f7a5c2e21d4" },
+      },
+      { type: "thread-compacted", threadId: info.threadId, turnId: "turn-1" },
+      {
+        type: "turn-completed",
+        threadId: info.threadId,
+        turnId: "turn-1",
+        status: "failed",
+        errorMessage: "401 Unauthorized",
+        errorDetails: {
+          codexErrorInfo: '{"httpConnectionFailed":{"httpStatusCode":401}}',
+          additionalDetails: "request id: req_123",
+        },
+      },
+    ]);
+  });
+
   it("ignores notifications this slice does not render, without crashing", async () => {
     const { transport, events, info } = await startedBackend();
 
     for (const [method, params] of [
-      ["turn/plan/updated", { threadId: info.threadId, turnId: "turn-1", explanation: null, plan: [{ step: "x", status: "pending" }] }],
       ["thread/tokenUsage/updated", { threadId: info.threadId, turnId: "turn-1", tokenUsage: { total: {}, last: {}, modelContextWindow: 1 } }],
-      ["item/reasoning/summaryTextDelta", { threadId: info.threadId, turnId: "turn-1", itemId: "r", delta: "think", summaryIndex: 0 }],
       ["serverRequest/resolved", { threadId: info.threadId, requestId: 0 }],
       ["deprecationNotice", { summary: "x", details: null }],
       ["someFutureNotification", { anything: true }],
@@ -337,6 +446,33 @@ describe("CodexBackend turn lifecycle", () => {
     }
 
     assert.deepEqual(events, []);
+  });
+
+  it("maps reasoning, command-output, patch-updated and plan notifications", async () => {
+    const { transport, events, info } = await startedBackend();
+    const base = { threadId: info.threadId, turnId: "turn-1" };
+
+    transport.server({ method: "item/reasoning/summaryPartAdded", params: { ...base, itemId: "r1", summaryIndex: 1 } });
+    transport.server({ method: "item/reasoning/summaryTextDelta", params: { ...base, itemId: "r1", summaryIndex: 1, delta: "thinking" } });
+    transport.server({ method: "item/reasoning/textDelta", params: { ...base, itemId: "r1", contentIndex: 0, delta: "raw" } });
+    transport.server({ method: "item/commandExecution/outputDelta", params: { ...base, itemId: "c1", delta: "stdout" } });
+    transport.server({
+      method: "item/fileChange/patchUpdated",
+      params: { ...base, itemId: "f1", changes: [{ path: "a.ts", kind: "update", diff: "@@" }] },
+    });
+    transport.server({
+      method: "turn/plan/updated",
+      params: { ...base, explanation: "why", plan: [{ step: "x", status: "inProgress" }] },
+    });
+
+    assert.deepEqual(events, [
+      { type: "reasoning-summary-part-added", ...base, itemId: "r1", summaryIndex: 1 },
+      { type: "reasoning-summary-delta", ...base, itemId: "r1", summaryIndex: 1, delta: "thinking" },
+      { type: "reasoning-text-delta", ...base, itemId: "r1", contentIndex: 0, delta: "raw" },
+      { type: "command-output-delta", ...base, itemId: "c1", delta: "stdout" },
+      { type: "file-change-patch-updated", ...base, itemId: "f1", changes: [{ path: "a.ts", kind: "update", diff: "@@" }] },
+      { type: "plan-updated", ...base, explanation: "why", plan: [{ step: "x", status: "inProgress" }] },
+    ]);
   });
 });
 
