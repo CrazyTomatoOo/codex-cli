@@ -30,6 +30,11 @@ export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
   { name: "export-clipboard", aliases: ["copy-session"], description: "把完整会话 Markdown 复制到剪贴板（别名 /copy-session）" },
   { name: "reconnect", aliases: [], description: "重新连接后台进程（自动重连失败后手动恢复）" },
   { name: "retry", aliases: [], description: "重试最近一次失败的 Turn" },
+  {
+    name: "expand-collapsed-history",
+    aliases: ["expand-history"],
+    description: "重新展开顶部被收起的较早 Turn（等价点击收拢占位条）",
+  },
 ];
 
 export interface ParsedSlashCommand {

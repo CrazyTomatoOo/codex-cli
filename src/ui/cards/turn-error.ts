@@ -33,6 +33,8 @@ export class TurnErrorCard implements Component {
   private expanded = false;
   private retried = false;
   private retryRegion: { start: number; end: number } | undefined;
+  /** `render(width)` cache key: width · expanded · retried (the only state this card has). */
+  private cache: { readonly key: string; readonly lines: readonly string[] } | undefined;
 
   constructor(options: TurnErrorCardOptions) {
     this.options = options;
@@ -52,6 +54,15 @@ export class TurnErrorCard implements Component {
 
   render(width: number): readonly string[] {
     const effectiveWidth = Math.max(1, Math.floor(width));
+    const key = `${String(effectiveWidth)}|${this.expanded ? 1 : 0}|${this.retried ? 1 : 0}`;
+    if (this.cache?.key === key) return this.cache.lines;
+
+    const lines = this.build(effectiveWidth);
+    this.cache = { key, lines };
+    return lines;
+  }
+
+  private build(effectiveWidth: number): readonly string[] {
     const inner = Math.max(1, effectiveWidth - 4);
     const rows: string[] = [];
 
@@ -79,7 +90,8 @@ export class TurnErrorCard implements Component {
   }
 
   invalidate(): void {
-    // Layout is derived from options + expanded flag; no cross-frame cache to drop.
+    // Theme change: the palette styles are baked into the cached rows.
+    this.cache = undefined;
   }
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {

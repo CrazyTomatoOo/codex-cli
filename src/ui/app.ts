@@ -82,7 +82,23 @@ import { UserMessageCard } from "./cards/user-message.js";
 import { WebSearchCard } from "./cards/web-search.js";
 import { Footer, type FooterActivity, type FooterState } from "./footer.js";
 import type { PlanSummary, RateWindowSummary } from "./footer-segments.js";
-import { HistoryTimeline } from "./history-timeline.js";
+import {
+  createHistoryItemViews,
+  HistoryTimeline,
+  type HistoryImageActions,
+} from "./history-timeline.js";
+import { EvictionPlaceholder } from "./eviction-placeholder.js";
+import { MOUNT_LIMITS, mountStats, planEviction, type MountedTurn } from "./mount-window.js";
+import {
+  accumulateCardSpans,
+  runAnchoredChange,
+  shouldForceFollow,
+  topDeltaChange,
+  type CardSpan,
+  type ForceFollowReason,
+  type ScrollPortLike,
+} from "./scroll-anchor.js";
+import { installSuspendGuard, isSuspendKey, SUSPEND_TOAST } from "./suspend-guard.js";
 import { createBuiltInSearchBridge, createSearchStyles, SEARCH_SCOPE_HINT, type BuiltInSearchBridge } from "./alt-search.js";
 import { DEFER_REQUEST_KEY, InterruptGate, routeGlobalKey } from "./key-routing.js";
 import {
@@ -130,6 +146,16 @@ import { ThemeManager } from "../render/theme-manager.js";
  * every timer, **restore the terminal first**, then let the backend terminate its process
  * group.
  */
+
+/**
+ * One live Turn's components in document order. The mount window evicts whole blocks, so a
+ * detachment never leaves half a Turn (or an orphan separator) behind.
+ */
+interface LiveTurnBlock {
+  readonly turnId: string;
+  readonly components: Component[];
+  complete: boolean;
+}
 
 export interface StartupNotice {
   readonly level: "warning" | "info";
@@ -244,6 +270,20 @@ class TuiApp implements App {
   private readonly footer: Footer;
   private readonly timeline = new Container();
   private readonly scroll: ScrollView;
+  /**
+   * Always document child 0 (`performance-and-windowing.md` §2.3): renders zero rows while
+   * nothing is collapsed, one row once the mount window detached the oldest Turns. Being
+   * first is what keeps every later upward page insert below it.
+   */
+  private readonly evictionPlaceholder: EvictionPlaceholder;
+  /** Live Turn blocks in document order, for mount accounting and whole-Turn eviction. */
+  private liveTurnBlocks: LiveTurnBlock[] = [];
+  private currentLiveBlock: LiveTurnBlock | undefined;
+  /** Live-mode Turns detached by the mount window (oldest first), for re-expansion. */
+  private liveEvictedTurnIds: string[] = [];
+  /** Cursor that can page the evicted region back in when the data layer no longer holds it. */
+  private evictedCursor: string | null = null;
+  private disposeSuspendGuard: () => void = () => {};
   private readonly exitPromise: Promise<AppExit>;
   private resolveExit: (exit: AppExit) => void = () => {};
 
@@ -443,9 +483,18 @@ class TuiApp implements App {
       requestRender: () => this.requestRender(),
       openFullView: (document) => this.openFullView(document),
       viewportRows: () => this.options.terminal.rows,
+      // Card pin toggles are height-changing local actions: route them through the same
+      // capture/restore transaction the timeline uses (spec §3.1).
+      anchoredChange: (mutate) => this.runCardAnchoredChange(mutate),
     });
 
+    this.evictionPlaceholder = new EvictionPlaceholder({
+      count: 0,
+      theme: this.themeManager.theme as Theme,
+      onActivate: () => this.expandCollapsedHistory(),
+    });
     this.scroll = new ScrollView(this.timeline, { follow: "end", primary: true, scrollbar: "always" });
+    this.timeline.addChild(this.evictionPlaceholder);
 
     // `basis: "auto"` + `grow: 1` is load-bearing twice over: live frames hand the scroll
     // view the leftover height, while `tui.stop()` re-prints the document with intrinsic
@@ -479,6 +528,9 @@ class TuiApp implements App {
     if (this.started) return this.exitPromise;
     this.started = true;
 
+    // `Ctrl+Z` must never suspend the TUI: a stopped process keeps the app-server writing
+    // into a stopped stdout pipe until it deadlocks (`lifecycle-and-resume.md` §2.2).
+    this.disposeSuspendGuard = installSuspendGuard({ toast: (message) => this.flash(message) });
     this.unsubscribeBackend = this.options.backend.onEvent((event) => this.handleBackendEvent(event));
     if (this.connection !== undefined) {
       this.connection.setRestoreHandler((context) => this.restoreAfterReconnect(context));
@@ -511,6 +563,13 @@ class TuiApp implements App {
 
   /** Runs before focus forwarding, so Ctrl+C never reaches the Editor. */
   private readonly handleInput: TuiInputListener = (data) => {
+    // Raw-mode `Ctrl+Z` never becomes SIGTSTP, so the byte is consumed here and the same
+    // toast explains that suspending is unsupported.
+    if (isSuspendKey(data)) {
+      this.flash(SUSPEND_TOAST);
+      return { consume: true };
+    }
+
     // `codex.defer-request` works in both directions and must be checked before the modal
     // branch: with a dialog up it suspends (hide + focus the Editor), with one suspended it
     // restores it (`keybindings-and-commands.md` §4.1, `interaction-approvals-steer.md` §3).
@@ -802,6 +861,12 @@ class TuiApp implements App {
     }
     if (spec.name === "retry") {
       this.handleRetryCommand();
+      return;
+    }
+    // `codex.expand-collapsed-history` (`performance-and-windowing.md` §2.3), default keys `[]`:
+    // reachable through the placeholder click and this slash command.
+    if (spec.name === "expand-collapsed-history") {
+      this.expandCollapsedHistory();
     }
   }
 
@@ -1000,6 +1065,10 @@ class TuiApp implements App {
       if (this.queue.state === "running" && this.queue.size > 0 && !this.turns.isStarting) this.sendNextQueued();
     }
     this.pollRateLimits();
+    // The second safe moment for a mount-window collapse check (spec §2.2): the Turn is
+    // settled, so no streaming delta can be interleaved with a detachment here.
+    if (this.currentLiveBlock?.turnId === event.turnId) this.currentLiveBlock.complete = true;
+    this.collectMountedTurns();
   }
 
   private handleItemStarted(item: StreamItem): void {
@@ -1579,7 +1648,7 @@ class TuiApp implements App {
     const turn = this.session.getTurn(newTurnId);
     const firstItem = turn?.items[0];
     if (firstItem === undefined || !this.revealItem(firstItem.id)) {
-      this.scroll.scrollToEnd();
+      this.forceFollowToEnd("scroll-to-latest");
       this.flash("已定位到重试产生的 Turn");
       return;
     }
@@ -1700,8 +1769,15 @@ class TuiApp implements App {
 
   /** Appends with the 1 blank line the timeline spec asks for between items. */
   private appendToTimeline(component: Component): void {
-    if (this.timeline.children.length > 0) this.timeline.addChild(new Spacer(1));
+    const block = this.currentTimelineBlock();
+    const hasContent = this.timeline.children.length > 1 || this.liveTurnBlocks.some((entry) => entry.components.length > 0);
+    if (hasContent) {
+      const spacer = new Spacer(1);
+      this.timeline.addChild(spacer);
+      block.components.push(spacer);
+    }
     this.timeline.addChild(component);
+    block.components.push(component);
     this.requestRender();
   }
 
@@ -1710,9 +1786,413 @@ class TuiApp implements App {
     const index = this.timeline.children.indexOf(component);
     if (index < 0) return;
     const previous = index > 0 ? this.timeline.children[index - 1] : undefined;
-    if (previous instanceof Spacer) this.timeline.removeChild(previous);
+    if (previous instanceof Spacer) {
+      this.timeline.removeChild(previous);
+      this.dropFromLiveBlocks(previous);
+    }
     this.timeline.removeChild(component);
+    this.dropFromLiveBlocks(component);
     this.requestRender();
+  }
+
+  // ── mount window (performance-and-windowing.md §2) ────────────────────────
+
+  /**
+   * The Turn block the next appended card belongs to. A Turn block is the unit the mount
+   * window evicts: detaching a whole Turn is what keeps the timeline top meaning "older
+   * complete Turns were collapsed", never a half Turn.
+   */
+  private currentTimelineBlock(): LiveTurnBlock {
+    if (this.currentLiveBlock !== undefined) return this.currentLiveBlock;
+    const block: LiveTurnBlock = { turnId: "", components: [], complete: false };
+    this.liveTurnBlocks.push(block);
+    this.currentLiveBlock = block;
+    return block;
+  }
+
+  /** `turn/start` accepted or `turn/started` arrived: later appends belong to this Turn. */
+  private beginLiveTurnBlock(turnId: string): void {
+    const current = this.currentLiveBlock;
+    if (current?.turnId === turnId) return;
+    if (current !== undefined) current.complete = true;
+    const block: LiveTurnBlock = { turnId, components: [], complete: false };
+    this.liveTurnBlocks.push(block);
+    this.currentLiveBlock = block;
+  }
+
+  private dropFromLiveBlocks(component: Component): void {
+    for (const block of this.liveTurnBlocks) {
+      const index = block.components.indexOf(component);
+      if (index >= 0) {
+        block.components.splice(index, 1);
+        return;
+      }
+    }
+  }
+
+  /**
+   * The scroll surface used by every anchor transaction, with a `settleLayout` that
+   * re-measures the document first: `ScrollView.scrollTo` clamps to the height known from
+   * the last layout, so a compensation that grew the timeline would otherwise be clamped
+   * away and the reader would jump.
+   */
+  private scrollPort(): ScrollPortLike {
+    const app = this;
+    return {
+      get scrollTop() {
+        return app.scroll.scrollTop;
+      },
+      scrollTo(position, options) {
+        app.scroll.scrollTo(position, options);
+      },
+      settleLayout() {
+        const width = app.documentWidth();
+        app.scroll.updateLayout(app.documentLineCount(width), Math.max(1, app.scroll.viewportHeight), () =>
+          app.requestRender(),
+        );
+      },
+    };
+  }
+
+  private documentWidth(): number {
+    return this.scroll.getContentWidth(Math.max(1, this.options.terminal.columns));
+  }
+
+  private documentLineCount(width = this.documentWidth()): number {
+    return this.timeline.render(width).length;
+  }
+
+  /** Component → stable item id, for pin/selection accounting and eviction cleanup. */
+  private componentItemIds(): Map<Component, string> {
+    const map = new Map<Component, string>();
+    for (const [id, card] of this.structuredCards) map.set(card, id);
+    for (const [id, card] of this.userMessageCards) map.set(card, id);
+    for (const [id, card] of this.agentCards) map.set(card, id);
+    return map;
+  }
+
+  private liveMountSnapshots(width: number): readonly MountedTurn[] {
+    const ids = this.componentItemIds();
+    let row = this.evictionPlaceholder.render(width).length;
+    const snapshots: MountedTurn[] = [];
+    for (const block of this.liveTurnBlocks) {
+      let height = 0;
+      let cards = 0;
+      const itemIds: string[] = [];
+      for (const component of block.components) {
+        height += component.render(width).length;
+        if (!(component instanceof Spacer)) cards += 1;
+        const id = ids.get(component);
+        if (id !== undefined) itemIds.push(id);
+      }
+      snapshots.push({
+        turnId: block.turnId,
+        top: row,
+        height,
+        cards,
+        complete: block.complete && block.turnId !== "",
+        itemIds,
+      });
+      row += height;
+    }
+    return snapshots;
+  }
+
+  private evictedTurnCount(): number {
+    return this.historyTimeline === undefined
+      ? this.liveEvictedTurnIds.length
+      : this.historyTimeline.evictedCount;
+  }
+
+  private updateEvictionPlaceholder(): void {
+    this.evictionPlaceholder.setCount(this.evictedTurnCount());
+  }
+
+  private historyPlaceholderRows(width: number): number {
+    return this.evictionPlaceholder.render(width).length;
+  }
+
+  /**
+   * The safe-moment mount-window check (`performance-and-windowing.md` §2.2). Called after an
+   * upward page insert and after a `turn/completed` settles — never from a streaming delta or
+   * a text-selection drag.
+   */
+  private collectMountedTurns(): void {
+    if (this.shuttingDown || this.switchingSession) return;
+    const width = this.documentWidth();
+    const placeholderRows = this.historyPlaceholderRows(width);
+    const snapshots =
+      this.historyTimeline === undefined
+        ? this.liveMountSnapshots(width)
+        : this.historyTimeline.mountSnapshots(width).map((snapshot) => ({ ...snapshot, top: snapshot.top + placeholderRows }));
+    if (snapshots.length === 0) return;
+
+    // `scrollTop` is only refreshed during layout, and a burst of streaming events can run
+    // many turns ahead of the last frame. While the view is stuck to the end the effective
+    // viewport is the document bottom, which is exactly when "everything above the guard"
+    // is safe to collapse (spec §2.2).
+    const documentLines = this.documentLineCount(width);
+    const viewportHeight = Math.max(1, this.scroll.viewportHeight);
+    const followingEnd = this.scroll.isFollowingEnd;
+    const scrollTop = followingEnd
+      ? Math.max(0, documentLines - viewportHeight)
+      : this.scroll.scrollTop;
+
+    const turnIds = planEviction({
+      turns: snapshots,
+      stats: mountStats(snapshots),
+      activeTurnId: this.turns.activeTurnId,
+      scrollTop,
+      followingEnd,
+      viewportHeight,
+      documentLines,
+    });
+    if (turnIds.length === 0) return;
+    this.evictMountedTurns(turnIds);
+  }
+
+  /** Detaches the planned Turns and compensates the reader by the exact removed row count. */
+  private evictMountedTurns(turnIds: readonly string[]): void {
+    const width = this.documentWidth();
+    const before = this.documentLineCount(width);
+    let evictedIds: readonly string[] = [];
+    let removedItemIds: readonly string[] = [];
+    let evictedItems = 0;
+
+    runAnchoredChange({
+      scroll: this.scrollPort(),
+      followingEnd: this.scroll.isFollowingEnd,
+      change: () => topDeltaChange(this.documentLineCount(width) - before),
+      mutate: () => {
+        if (this.historyTimeline === undefined) {
+          const outcome = this.evictLiveTurns(turnIds, width);
+          removedItemIds = outcome.itemIds;
+          evictedItems = outcome.evicted;
+          evictedIds = [...this.liveEvictedTurnIds];
+        } else {
+          const snapshots = this.historyTimeline.mountSnapshots(width);
+          removedItemIds = snapshots
+            .filter((snapshot) => turnIds.includes(snapshot.turnId))
+            .flatMap((snapshot) => snapshot.itemIds ?? []);
+          this.historyTimeline.evictTurns(turnIds);
+          evictedIds = this.historyTimeline.evictedTurnIds();
+        }
+        // The evicted region can only be re-fetched through the cursor the session had when
+        // the collapse happened; the data layer normally still holds the turns.
+        this.evictedCursor = this.session.nextCursor;
+        this.updateEvictionPlaceholder();
+      },
+    });
+
+    // `selectedId` must never point at a detached card (`keybindings-and-commands.md` §2.2).
+    if (this.cardContext.selectedId !== null && removedItemIds.includes(this.cardContext.selectedId)) {
+      this.cardContext.selectedId = null;
+    }
+    void evictedItems;
+    void evictedIds;
+    this.requestRender();
+  }
+
+  /** Detaches whole Turn blocks from the live document; data-layer objects stay in the store. */
+  private evictLiveTurns(
+    turnIds: readonly string[],
+    width: number,
+  ): { readonly removed: number; readonly evicted: number; readonly itemIds: readonly string[] } {
+    const targets = new Set(turnIds);
+    const ids = this.componentItemIds();
+    const removedIds: string[] = [];
+    let removed = 0;
+    let evicted = 0;
+    const keep: LiveTurnBlock[] = [];
+
+    for (const block of this.liveTurnBlocks) {
+      if (block.turnId === "" || !targets.has(block.turnId)) {
+        keep.push(block);
+        continue;
+      }
+      evicted += 1;
+      this.liveEvictedTurnIds.push(block.turnId);
+      for (const component of block.components) {
+        removed += component.render(width).length;
+        const id = ids.get(component);
+        if (id !== undefined) removedIds.push(id);
+        this.timeline.removeChild(component);
+      }
+    }
+    this.liveTurnBlocks = keep;
+    if (this.currentLiveBlock !== undefined && targets.has(this.currentLiveBlock.turnId)) {
+      this.currentLiveBlock = undefined;
+    }
+
+    // Drop the app-level references too: keeping the card objects alive would keep their
+    // render caches (the actual memory) alive as well, defeating the collapse.
+    for (const id of removedIds) {
+      this.structuredCards.delete(id);
+      this.userMessageCards.delete(id);
+      this.agentCards.delete(id);
+      this.commandCards.delete(id);
+      this.reasoningCards.delete(id);
+      this.mcpCards.delete(id);
+      this.webSearchCards.delete(id);
+      this.planTextCards.delete(id);
+      this.fileChangeCards.delete(id);
+      this.fileChangeTurns.delete(id);
+    }
+    return { removed, evicted, itemIds: removedIds };
+  }
+
+  /**
+   * Placeholder click / `codex.expand-collapsed-history`: rebuild the 20 Turns adjacent to
+   * the collapsed region from the data layer, update the placeholder count and keep the
+   * viewport on the same content (`scrollTopBefore + addedLines`, `disableFollow: true`).
+   */
+  private expandCollapsedHistory(): void {
+    if (this.evictedTurnCount() === 0) return;
+    const width = this.documentWidth();
+    const before = this.documentLineCount(width);
+    let expanded = 0;
+
+    runAnchoredChange({
+      scroll: this.scrollPort(),
+      followingEnd: this.scroll.isFollowingEnd,
+      change: () => topDeltaChange(this.documentLineCount(width) - before),
+      mutate: () => {
+        expanded = this.expandAdjacentBatch(MOUNT_LIMITS.expandTurns);
+        this.updateEvictionPlaceholder();
+      },
+    });
+
+    if (expanded > 0) this.flash(`已重新展开 ${String(expanded)} 个较早的 Turn`);
+    this.requestRender();
+  }
+
+  /** Re-expands the newest evicted batch; returns the number of Turns that came back. */
+  private expandAdjacentBatch(count: number): number {
+    if (this.historyTimeline !== undefined) return this.historyTimeline.expandAdjacent(count).turnIds.length;
+    return this.expandLiveAdjacent(count);
+  }
+
+  private historyImageActions(): HistoryImageActions {
+    return {
+      openImageViewer: (source) => this.openImageViewer(source),
+      openOriginalImage: (path) => this.openOriginalImage(path),
+      forceImageFallback: this.forceImageFallback,
+    };
+  }
+
+  private expandLiveAdjacent(count: number): number {
+    const take = this.liveEvictedTurnIds.slice(Math.max(0, this.liveEvictedTurnIds.length - Math.max(0, Math.floor(count))));
+    if (take.length === 0) return 0;
+    const rebuilt: LiveTurnBlock[] = [];
+    const components: Component[] = [];
+    const actions = this.historyImageActions();
+    for (const turnId of take) {
+      const turn = this.session.getTurn(turnId);
+      if (turn === undefined) continue;
+      const block: LiveTurnBlock = { turnId, components: [], complete: true };
+      for (const item of turn.items) {
+        const views = createHistoryItemViews(turn, item, this.cardContext, actions);
+        const primary = views[0];
+        // Register the rebuilt card so `/search-full` + `revealItem` can locate it again.
+        if (primary !== undefined) this.structuredCards.set(item.id, primary);
+        for (const view of views) {
+          if (block.components.length > 0) block.components.push(new Spacer(1));
+          block.components.push(view);
+        }
+      }
+      components.push(...block.components);
+      rebuilt.push(block);
+    }
+    this.liveEvictedTurnIds = this.liveEvictedTurnIds.slice(0, this.liveEvictedTurnIds.length - take.length);
+    if (rebuilt.length === 0) return 0;
+
+    // Restored Turns go directly below the placeholder (or the pre-Turn notice block) and
+    // above the previously mounted blocks, preserving document order.
+    const anchorChild = this.liveTurnBlocks.find((block) => block.components.length > 0)?.components[0];
+    const insertAt = anchorChild === undefined ? this.timeline.children.length : this.timeline.children.indexOf(anchorChild);
+    this.timeline.children.splice(insertAt, 0, ...components);
+    this.liveTurnBlocks = [...rebuilt, ...this.liveTurnBlocks];
+    if (this.currentLiveBlock === undefined) this.currentLiveBlock = this.liveTurnBlocks.at(-1);
+    return rebuilt.length;
+  }
+
+  /** Whether a Turn's cards are currently detached by the mount window. */
+  private isTurnEvicted(turnId: string): boolean {
+    return this.historyTimeline === undefined
+      ? this.liveEvictedTurnIds.includes(turnId)
+      : this.historyTimeline.evictedTurnIds().includes(turnId);
+  }
+
+  /**
+   * `/search-full` contract (`search-and-export.md` §1.2): a hit inside a collapsed region
+   * re-expands the containing batch before the pin + scroll, so the hit has a mounted card.
+   */
+  private ensureTurnMounted(turnId: string): boolean {
+    let guard = 0;
+    while (this.isTurnEvicted(turnId) && guard < 500) {
+      const expanded = this.expandAdjacentBatch(MOUNT_LIMITS.expandTurns);
+      if (expanded === 0) break;
+      guard += 1;
+    }
+    this.updateEvictionPlaceholder();
+    return !this.isTurnEvicted(turnId);
+  }
+
+  /**
+   * The only road to a forced re-attach to the bottom
+   * (`performance-and-windowing.md` §3.2). Any other height change goes through
+   * `runAnchoredChange` / native `follow: "end"` and keeps the reader's position — in
+   * particular a mid-Turn steer and reconnect reconciliation never pass through here.
+   */
+  private forceFollowToEnd(reason: ForceFollowReason): void {
+    if (!shouldForceFollow(reason)) return;
+    this.scroll.scrollToEnd();
+  }
+
+  /** Card pin toggles: same transaction, with card granularity for the anchor. */
+  private runCardAnchoredChange<T>(mutate: () => T): T {
+    const width = this.documentWidth();
+    return runAnchoredChange({
+      scroll: this.scrollPort(),
+      followingEnd: this.scroll.isFollowingEnd,
+      change: { kind: "card-height-change" },
+      cardsBefore: () => this.documentCardSpans(width),
+      cardsAfter: () => this.documentCardSpans(width),
+      mutate,
+    });
+  }
+
+  /**
+   * Density / `card_style` switch: a global reflow. The first visible non-placeholder card's
+   * stable `itemId` plus its in-card offset is captured before the switch and restored by its
+   * new row afterwards, with `disableFollow` so the reader stays where they were.
+   */
+  private runRelayout<T>(mutate: () => T): T {
+    const width = this.documentWidth();
+    return runAnchoredChange({
+      scroll: this.scrollPort(),
+      followingEnd: this.scroll.isFollowingEnd,
+      change: { kind: "relayout" },
+      cardsBefore: () => this.documentCardSpans(width),
+      cardsAfter: () => this.documentCardSpans(width),
+      mutate,
+    });
+  }
+
+  /** Stable card spans in document order, for anchor capture/restore. */
+  private documentCardSpans(width: number): readonly CardSpan[] {
+    if (this.historyTimeline !== undefined) {
+      const offset = this.historyPlaceholderRows(width);
+      return this.historyTimeline.cardSpans(width).map((span) => ({ ...span, top: span.top + offset }));
+    }
+    const ids = this.componentItemIds();
+    return accumulateCardSpans(
+      this.timeline.children.map((component) => {
+        const itemId = ids.get(component);
+        return itemId === undefined ? { component } : { component, itemId };
+      }),
+      width,
+    );
   }
 
   private async startTurn(
@@ -1745,7 +2225,8 @@ class TuiApp implements App {
       options.onStarted?.(turnId);
       options.card?.markSent();
       this.clearSentAttachments(options.attachments);
-      this.scroll.scrollToEnd();
+      // Whitelist 1: the user submitted a normal new Turn.
+      this.forceFollowToEnd("user-turn-start");
       return true;
     } catch (error) {
       this.turns.endStart();
@@ -1771,6 +2252,8 @@ class TuiApp implements App {
   private noteTurnStarted(turnId: string): void {
     if (this.shuttingDown) return;
     this.turns.noteStarted(turnId);
+    // New Turn boundary for the mount window: everything appended from here belongs to it.
+    this.beginLiveTurnBlock(turnId);
     this.updateFooter({ activity: "running", transient: null });
     this.startSpinner();
   }
@@ -2032,7 +2515,8 @@ class TuiApp implements App {
         this.adoptThread(info, false);
         this.resetTimeline();
         this.mountHistory();
-        this.scroll.scrollToEnd();
+        // Whitelist 3: a restored session lands on the newest Turn.
+        this.forceFollowToEnd("session-restore");
         return;
       }
       case "writer-conflict":
@@ -2060,7 +2544,7 @@ class TuiApp implements App {
       this.adoptThread(info, false);
       this.resetTimeline();
       this.appendNotice("已新建会话", dim);
-      this.scroll.scrollToEnd();
+      this.forceFollowToEnd("session-restore");
     } catch (error) {
       this.appendNotice(`✗ 新建会话失败：${messageOf(error)}`, this.palette.error);
     } finally {
@@ -2080,7 +2564,7 @@ class TuiApp implements App {
         this.adoptThread({ ...this.currentThread, threadId }, true);
         this.resetTimeline();
         this.mountHistory();
-        this.scroll.scrollToEnd();
+        this.forceFollowToEnd("session-restore");
         return;
       }
       this.handleRestoreOutcome(outcome, threadId);
@@ -2108,7 +2592,7 @@ class TuiApp implements App {
         this.resetTimeline();
         this.mountHistory();
         this.appendNotice("已分叉为新会话，可继续对话", dim);
-        this.scroll.scrollToEnd();
+        this.forceFollowToEnd("session-restore");
         return;
       }
       this.handleRestoreOutcome(outcome, info.threadId);
@@ -2199,9 +2683,16 @@ class TuiApp implements App {
     this.closeSearchInput();
     this.closeSearchResult();
     this.closeExportTriage();
+    this.disposeSuspendGuard();
     this.historyTimeline?.dispose();
     for (const card of this.commandCards.values()) void card.dispose();
     this.timeline.clear();
+    this.liveTurnBlocks = [];
+    this.currentLiveBlock = undefined;
+    this.liveEvictedTurnIds = [];
+    this.evictedCursor = null;
+    this.evictionPlaceholder.setCount(0);
+    this.timeline.addChild(this.evictionPlaceholder);
     this.userItems.clear();
     this.userMessageCards.clear();
     this.agentCards.clear();
@@ -2232,6 +2723,12 @@ class TuiApp implements App {
 
   private mountHistory(): void {
     this.timeline.clear();
+    this.liveTurnBlocks = [];
+    this.currentLiveBlock = undefined;
+    this.liveEvictedTurnIds = [];
+    this.evictionPlaceholder.setCount(0);
+    // The placeholder is always document child 0, so a later upward page insert lands below it.
+    this.timeline.addChild(this.evictionPlaceholder);
     const timeline = new HistoryTimeline({
       store: this.session,
       pager: this.pager,
@@ -2242,6 +2739,9 @@ class TuiApp implements App {
       openImageViewer: (source) => this.openImageViewer(source),
       openOriginalImage: (path) => this.openOriginalImage(path),
       forceImageFallback: this.forceImageFallback,
+      isFollowingEnd: () => this.scroll.isFollowingEnd,
+      // Safe moment for the mount-window collapse check after an upward page insert.
+      onPageInserted: () => this.collectMountedTurns(),
     });
     this.historyTimeline = timeline;
     this.timeline.addChild(timeline);
@@ -2279,10 +2779,12 @@ class TuiApp implements App {
   }
 
   private setDensity(preset: DensityPreset): void {
-    this.density = preset;
-    this.cardContext.density = preset;
-    this.updateFooter({ density: preset });
-    this.invalidateTimeline();
+    this.runRelayout(() => {
+      this.density = preset;
+      this.cardContext.density = preset;
+      this.updateFooter({ density: preset });
+      this.invalidateTimeline();
+    });
   }
 
   private handleDensityCommand(args: readonly string[]): void {
@@ -2299,10 +2801,12 @@ class TuiApp implements App {
   }
 
   private setCardStyle(style: CardStyle): void {
-    this.cardStyle = style;
-    this.cardContext.cardStyle = style;
-    this.invalidateTimeline();
-    void this.persistAppearance();
+    this.runRelayout(() => {
+      this.cardStyle = style;
+      this.cardContext.cardStyle = style;
+      this.invalidateTimeline();
+      void this.persistAppearance();
+    });
   }
 
   private handleCardStyleCommand(args: readonly string[]): void {
@@ -2627,6 +3131,9 @@ class TuiApp implements App {
   private focusFullHit(): void {
     const hit = this.lastFullSearch?.hits[this.searchIndex];
     if (hit === undefined) return;
+    // A hit inside a collapsed region re-expands the containing batch first, then pins and
+    // scrolls — otherwise there would be no mounted card to reveal (`search-and-export.md` §1.2).
+    this.ensureTurnMounted(hit.turnId);
     this.pins.set(hit.itemId, "pinned-open");
     this.invalidateTimeline();
     this.revealItem(hit.itemId);
@@ -2952,6 +3459,7 @@ class TuiApp implements App {
     this.searchResultInstance = undefined;
     this.exportTriageOverlay = undefined;
     this.exportTriageInstance = undefined;
+    this.disposeSuspendGuard();
     this.historyTimeline?.dispose();
     for (const card of this.commandCards.values()) void card.dispose();
     this.fileChangeCards.clear();
