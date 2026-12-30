@@ -139,18 +139,23 @@ describe("mapItem typed projections", () => {
     assert.deepEqual(plan, { kind: "plan-text", id: "p1", text: "1. do it", raw: { type: "plan", id: "p1", text: "1. do it" } });
   });
 
-  it("keeps file changes and unknown items as other with their raw payload", () => {
+  it("projects file changes with their change list and keeps the raw payload", () => {
     const item = mapItem({
       type: "fileChange",
       id: "f1",
       status: "completed",
       changes: [{ path: "a.ts", kind: { type: "update", move_path: null }, diff: "+x" }],
     });
-    assert.equal(item?.kind, "other");
-    if (item?.kind === "other") {
-      assert.equal(item.itemType, "fileChange");
-      assert.equal(item.raw?.["type"], "fileChange");
+    assert.equal(item?.kind, "file-change");
+    if (item?.kind === "file-change") {
+      assert.deepEqual(item.changes, [{ path: "a.ts", kind: "update", movePath: null, diff: "+x" }]);
+      assert.equal(item.status, "completed");
+      assert.equal(item.raw["type"], "fileChange");
     }
+
+    const unknown = mapItem({ type: "sleep", id: "s1" });
+    assert.equal(unknown?.kind, "other");
+    if (unknown?.kind === "other") assert.equal(unknown.itemType, "sleep");
   });
 });
 
@@ -248,5 +253,44 @@ describe("StreamItem shape", () => {
   it("keeps user and agent items unchanged for the existing slice", () => {
     const item: StreamItem = { kind: "user-message", id: "u", text: "hi" };
     assert.deepEqual(item, { kind: "user-message", id: "u", text: "hi" });
+  });
+});
+describe("fileChange patch updates", () => {
+  it("maps patchUpdated and turn/diff/updated, and ignores the deprecated outputDelta", async () => {
+    const { transport, events, threadId } = await startedBackend();
+
+    transport.server({
+      method: "item/fileChange/patchUpdated",
+      params: {
+        threadId,
+        turnId: "turn-1",
+        itemId: "f1",
+        changes: [{ path: "a.ts", kind: { type: "update", move_path: null }, diff: "@@ -1 +1 @@\n-a\n+b" }],
+      },
+    });
+    transport.server({
+      method: "turn/diff/updated",
+      params: { threadId, turnId: "turn-1", diff: "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b" },
+    });
+    transport.server({
+      method: "item/fileChange/outputDelta",
+      params: { threadId, turnId: "turn-1", itemId: "f1", delta: "+legacy" },
+    });
+
+    assert.deepEqual(events, [
+      {
+        type: "file-change-patch-updated",
+        threadId,
+        turnId: "turn-1",
+        itemId: "f1",
+        changes: [{ path: "a.ts", kind: { type: "update", move_path: null }, diff: "@@ -1 +1 @@\n-a\n+b" }],
+      },
+      {
+        type: "turn-diff-updated",
+        threadId,
+        turnId: "turn-1",
+        diff: "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b",
+      },
+    ]);
   });
 });

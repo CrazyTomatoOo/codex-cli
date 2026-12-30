@@ -7,18 +7,13 @@ import {
 } from "@earendil-works/pi-tui";
 
 import type { OlderPageSource } from "../backend/history-pager.js";
-import {
-  SessionStore,
-  itemDisplayStatus,
-  type FileUpdate,
-  type SessionItem,
-  type SessionTurn,
-} from "../backend/session-store.js";
-import { BUILTIN_PALETTES, createMarkdownThemeFrom, createTheme, type Theme } from "../render/palette.js";
+import { SessionStore, itemDisplayStatus, type SessionItem, type SessionTurn } from "../backend/session-store.js";
+import { BUILTIN_PALETTES, createMarkdownThemeFrom, createTheme } from "../render/palette.js";
 import { createHighlightCode } from "../render/highlight.js";
 import { dim } from "../render/styles.js";
 import { createCardContext, type CardContext } from "./cards/base-card.js";
 import { CommandCard, type CommandStatus } from "./cards/command.js";
+import { FileChangeCard, type FileChangeStatus } from "./cards/file-change.js";
 import { ErrorCard } from "./cards/error.js";
 import { ImageCard, type ImageViewerSource } from "./cards/image.js";
 import { McpCard } from "./cards/mcp.js";
@@ -422,7 +417,14 @@ function createHistoryItemViews(
     case "plan":
       return [new PlanTextCard({ id: item.id, context, text: item.text })];
     case "fileChange":
-      return [new FileChangeView(turn, item, context.theme)];
+      return [
+        new FileChangeCard({
+          id: item.id,
+          context,
+          changes: item.changes,
+          status: settledFileChangeStatus(turn, item),
+        }),
+      ];
     case "contextCompaction":
       return [new StaticLines([dim("── 上下文已压缩（compacted）──")])];
     case "other":
@@ -446,19 +448,12 @@ function createHistoryImageCard(
   });
 }
 
-/** Diff rendering itself belongs to ticket #19; the settled stats view stays here. */
-class FileChangeView implements Component {
-  constructor(
-    private readonly turn: SessionTurn,
-    private readonly item: Extract<SessionItem, { kind: "fileChange" }>,
-    private readonly theme: Theme,
-  ) {}
-
-  invalidate(): void {}
-
-  render(width: number): readonly string[] {
-    return renderFileChange(this.turn, this.item, this.theme, Math.max(1, Math.floor(width)));
-  }
+function settledFileChangeStatus(
+  turn: SessionTurn,
+  item: Extract<SessionItem, { kind: "fileChange" }>,
+): FileChangeStatus {
+  const status = itemDisplayStatus(turn, item);
+  return status === "completed" || status === "failed" || status === "declined" ? status : "inProgress";
 }
 
 function settledCommandStatus(
@@ -497,76 +492,6 @@ function historyMcpResult(value: unknown): {
     }
   }
   return { text: texts.join("\n"), images };
-}
-
-function renderFileChange(
-  turn: SessionTurn,
-  item: Extract<SessionItem, { kind: "fileChange" }>,
-  palette: Theme,
-  width: number,
-): readonly string[] {
-  let added = 0;
-  let deleted = 0;
-  for (const change of item.changes) {
-    const counts = countDiff(change);
-    added += counts.added;
-    deleted += counts.deleted;
-  }
-
-  const status = displayStatusLabel(turn, item, palette);
-  const header = `修改 ${item.changes.length} 个文件 · +${added} −${deleted}`;
-  const lines: string[] = [pad(`${palette.text(header)}${status === "" ? "" : `  ${status}`}`, width)];
-  for (const change of item.changes) {
-    const counts = countDiff(change);
-    lines.push(pad(dim(`  ${fileMarker(change)} ${fileLabel(change)} +${counts.added} −${counts.deleted}`), width));
-  }
-  return lines;
-}
-
-function displayStatusLabel(turn: SessionTurn, item: SessionItem, palette: Theme): string {
-  const status = itemDisplayStatus(turn, item);
-  switch (status) {
-    case "completed":
-      return palette.ok("✓ 完成");
-    case "failed":
-      return palette.error("✗ 失败");
-    case "declined":
-      return dim("⊘ 已拒绝");
-    case "interrupted":
-      return dim("◼ 已中断");
-    case "inProgress":
-      return dim("… 未完成");
-  }
-}
-
-function fileMarker(change: FileUpdate): string {
-  if (change.kind === "add") return "A";
-  if (change.kind === "delete") return "D";
-  return change.movePath === null ? "M" : "R";
-}
-
-function fileLabel(change: FileUpdate): string {
-  return change.movePath === null ? change.path : `${change.path} -> ${change.movePath}`;
-}
-
-/** Counts `+`/`-` content lines; add/delete payloads are raw text (no diff markers). */
-function countDiff(change: FileUpdate): { added: number; deleted: number } {
-  if (change.kind === "add") return { added: countLines(change.diff), deleted: 0 };
-  if (change.kind === "delete") return { added: 0, deleted: countLines(change.diff) };
-
-  let added = 0;
-  let deleted = 0;
-  for (const line of change.diff.split("\n")) {
-    if (line.startsWith("+++") || line.startsWith("---")) continue;
-    if (line.startsWith("+")) added += 1;
-    else if (line.startsWith("-")) deleted += 1;
-  }
-  return { added, deleted };
-}
-
-function countLines(text: string): number {
-  if (text === "") return 0;
-  return text.replace(/\n$/, "").split("\n").length;
 }
 
 function formatDuration(ms: number): string {

@@ -16,6 +16,7 @@ import type {
   TurnTerminalStatus,
 } from "./backend.js";
 import { BackendRequestError } from "./backend.js";
+import { parseFileChanges } from "./session-store.js";
 import { buildUserInput } from "./user-input.js";
 import type { SupervisorExit } from "./process-supervisor.js";
 
@@ -352,6 +353,13 @@ export class CodexBackend implements BackendClient {
         this.emit({ type: "file-change-patch-updated", threadId, turnId, itemId, changes });
         return;
       }
+      case "turn/diff/updated": {
+        const turnId = asString(params.turnId);
+        const diff = asString(params.diff);
+        if (turnId === undefined || diff === undefined) return;
+        this.emit({ type: "turn-diff-updated", threadId, turnId, diff });
+        return;
+      }
       case "turn/plan/updated": {
         const turnId = asString(params.turnId);
         const plan = asArray(params.plan);
@@ -482,6 +490,14 @@ export function mapItem(rawItem: unknown): StreamItem | undefined {
       };
     case "plan":
       return { kind: "plan-text", id, text: asString(item.text) ?? "", raw };
+    case "fileChange":
+      return {
+        kind: "file-change",
+        id,
+        changes: parseFileChanges(asArray(item.changes) ?? []),
+        status: asCommandStatus(item.status),
+        raw,
+      };
     default:
       return { kind: "other", id, itemType: asString(item.type) ?? "unknown", raw };
   }
