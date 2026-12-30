@@ -34,6 +34,11 @@ export interface FullViewDocument {
   /** Running commands notify the reader so it can follow appends while at the bottom. */
   subscribe?(listener: () => void): () => void;
   readonly wrapDefault?: boolean;
+  /**
+   * Which reader handles this document. `mermaid` opens the pan/zoom overlay that reads
+   * untruncated diagram lines; omitted means the generic full-view reader.
+   */
+  readonly variant?: "mermaid";
 }
 
 export interface CardContext {
@@ -145,6 +150,11 @@ export abstract class BaseCard implements Component {
     return undefined;
   }
 
+  /** Label of the full-view action in the header (`放大` for readers that zoom instead). */
+  protected fullViewLabel(): string {
+    return "全文";
+  }
+
   // ── pin / selection ───────────────────────────────────────────────────────
 
   isExpanded(): boolean {
@@ -241,7 +251,7 @@ export abstract class BaseCard implements Component {
   private rightActions(theme: Theme, expanded: boolean): string {
     const status = this.headerRight();
     const actions: string[] = [];
-    if (this.fullViewDocument() !== undefined) actions.push("全文");
+    if (this.fullViewDocument() !== undefined) actions.push(this.fullViewLabel());
     actions.push(expanded ? "收起" : "展开");
     const hint = theme.muted(actions.join("  "));
     return status === "" ? hint : `${status}  ${hint}`;

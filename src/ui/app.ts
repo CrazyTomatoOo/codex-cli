@@ -43,6 +43,7 @@ import {
 } from "../config/toml-config.js";
 import { createHighlightCode } from "../render/highlight.js";
 import { registerImageTranscoder } from "../render/image-codec.js";
+import { MermaidEngine } from "../render/mermaid-engine.js";
 import { BUILTIN_THEME_NAMES, type Theme } from "../render/palette.js";
 import {
   DENSITY_LABELS,
@@ -72,6 +73,7 @@ import { openLocalFile } from "./open-external.js";
 import { ConflictDialog, type ConflictChoice, type ConflictVariant } from "./overlays/conflict-dialog.js";
 import { FullViewOverlay } from "./overlays/full-view.js";
 import { ImageViewerOverlay } from "./overlays/image-viewer.js";
+import { MermaidZoomOverlay } from "./overlays/mermaid-zoom.js";
 import { SessionPicker } from "./overlays/session-picker.js";
 import { QueuePreviewBar } from "./queue-preview.js";
 import { ThemePickerOverlay, type ThemePickerItem } from "./overlays/theme-picker.js";
@@ -155,6 +157,8 @@ class TuiApp implements App {
   private readonly configHome: string | undefined;
   private readonly pins = new PinStore();
   private readonly cardContext: CardContext;
+  /** One engine per app so every diagram shares the parse/ANSI caches. */
+  private readonly mermaidEngine = new MermaidEngine();
   private readonly structuredCards = new Map<string, Component>();
   private readonly commandCards = new Map<string, CommandCard>();
   private readonly reasoningCards = new Map<string, ReasoningCard>();
@@ -172,7 +176,7 @@ class TuiApp implements App {
   private themePickerOverlay: OverlayHandle | undefined;
   private themePickerInstance: ThemePickerOverlay | undefined;
   private fullViewOverlay: OverlayHandle | undefined;
-  private fullViewInstance: FullViewOverlay | undefined;
+  private fullViewInstance: { dispose(): void } | undefined;
   private readonly doubleCtrlWindowMs: number;
   private readonly tui: TuiAltScreen;
   private readonly editor: Editor;
@@ -999,13 +1003,25 @@ class TuiApp implements App {
     const existing = this.agentCards.get(itemId);
     if (existing) return existing;
 
-    const markdown = new Markdown(
-      "",
-      2,
-      0,
-      this.themeManager.markdownTheme({ highlightCode: createHighlightCode(this.themeManager.theme) }),
-    );
-    const card = new AssistantMarkdownCard({ markdown, requestRender: () => this.requestRender() });
+    // Every prose slice of one message needs its own Markdown; the theme callbacks stay
+    // bound to the live palette, so a `/theme` switch reaches slices made later too.
+    const makeMarkdown = (): Markdown =>
+      new Markdown(
+        "",
+        2,
+        0,
+        this.themeManager.markdownTheme({ highlightCode: createHighlightCode(this.themeManager.theme) }),
+      );
+    const card = new AssistantMarkdownCard({
+      markdown: makeMarkdown(),
+      requestRender: () => this.requestRender(),
+      mermaid: {
+        context: this.cardContext,
+        createMarkdown: makeMarkdown,
+        engine: this.mermaidEngine,
+        idPrefix: itemId,
+      },
+    });
     this.agentCards.set(itemId, card);
     this.appendToTimeline(card);
     return card;
@@ -1800,14 +1816,19 @@ class TuiApp implements App {
   private openFullView(document: FullViewDocument): void {
     if (this.fullViewOverlay !== undefined) return;
     const height = Math.max(6, Math.floor((this.options.terminal.rows || 24) * 0.85));
-    const overlay = new FullViewOverlay({
+    const overlayOptions = {
       document,
       theme: this.themeManager.theme as Theme,
       height,
       requestRender: () => this.requestRender(),
-      notify: (message) => this.flash(message),
+      notify: (message: string) => this.flash(message),
       onClose: () => this.closeFullView(),
-    });
+    };
+    // Mermaid documents read untruncated diagram lines and pan instead of soft-wrapping.
+    const overlay =
+      document.variant === "mermaid"
+        ? new MermaidZoomOverlay(overlayOptions)
+        : new FullViewOverlay(overlayOptions);
     this.fullViewInstance = overlay;
     this.fullViewOverlay = this.tui.showOverlay(overlay, {
       width: "92%",
