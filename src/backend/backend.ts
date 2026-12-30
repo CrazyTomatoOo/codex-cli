@@ -18,9 +18,33 @@ export interface ThreadStartInfo {
   readonly historyMode: string | null;
 }
 
+/** Protocol-shaped user input. Kept here so the UI seam speaks the wire vocabulary. */
+export type UserInput =
+  | { readonly type: "text"; readonly text: string; readonly text_elements: readonly unknown[] }
+  | { readonly type: "localImage"; readonly path: string };
+
+export interface StartTurnInput {
+  readonly text: string;
+  /** Defaults to a single text item built from `text`. */
+  readonly input?: readonly UserInput[];
+  readonly clientUserMessageId?: string;
+}
+
+export interface SteerTurnInput {
+  readonly expectedTurnId: string;
+  readonly clientUserMessageId: string;
+  readonly input: readonly UserInput[];
+}
+
 /** The parts of a protocol item the first vertical slice renders. */
 export type StreamItem =
-  | { readonly kind: "user-message"; readonly id: string; readonly text: string }
+  | {
+      readonly kind: "user-message";
+      readonly id: string;
+      readonly text: string;
+      /** Echoed `clientUserMessageId` for optimistic steer cards. */
+      readonly clientId?: string;
+    }
   | { readonly kind: "agent-message"; readonly id: string; readonly text: string }
   | { readonly kind: "other"; readonly id: string; readonly itemType: string };
 
@@ -35,6 +59,10 @@ export type BackendEvent =
       readonly turnId: string;
       readonly status: TurnTerminalStatus;
       readonly errorMessage?: string;
+      readonly errorDetails?: {
+        readonly codexErrorInfo?: string;
+        readonly additionalDetails?: string;
+      };
     }
   | { readonly type: "item-started"; readonly threadId: string; readonly turnId: string; readonly item: StreamItem }
   | { readonly type: "item-completed"; readonly threadId: string; readonly turnId: string; readonly item: StreamItem }
@@ -47,6 +75,7 @@ export type BackendEvent =
     }
   | { readonly type: "warning"; readonly message: string }
   | { readonly type: "error"; readonly message: string; readonly willRetry: boolean }
+  | { readonly type: "thread-compacted"; readonly threadId: string; readonly turnId: string }
   | {
       readonly type: "backend-exited";
       readonly expected: boolean;
@@ -56,12 +85,35 @@ export type BackendEvent =
 
 export type BackendEventListener = (event: BackendEvent) => void;
 
+/**
+ * A JSON-RPC error surfaced through the domain seam. `code` is the protocol code
+ * (`-32600` for the steer/interrupt fallbacks in `interaction-approvals-steer.md` §4).
+ */
+export class BackendRequestError extends Error {
+  readonly code: number;
+  readonly data: unknown;
+
+  constructor(code: number, message: string, data?: unknown) {
+    super(message);
+    this.name = "BackendRequestError";
+    this.code = code;
+    this.data = data;
+  }
+}
+
+/** The protocol code of a domain error, if it carries one. */
+export function backendErrorCode(error: unknown): number | undefined {
+  return error instanceof BackendRequestError ? error.code : undefined;
+}
+
 /** What the app may ask of a backend. */
 export interface BackendClient {
   /** Opens a new Thread for the session's cwd. Called once, before the UI starts. */
   startThread(): Promise<ThreadStartInfo>;
   /** Starts a Turn with a single text input. */
-  startTurn(input: { text: string }): Promise<{ turnId: string }>;
+  startTurn(input: StartTurnInput): Promise<{ turnId: string }>;
+  /** Adds input to an already-running Turn (`turn/steer`). */
+  steerTurn(input: SteerTurnInput): Promise<{ turnId: string }>;
   /** Interrupts the given Turn; a no-op error from the server is swallowed. */
   interruptTurn(turnId: string): Promise<void>;
   /** Escape hatch for methods without a dedicated wrapper (e.g. `thread/list`). */

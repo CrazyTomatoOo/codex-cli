@@ -166,7 +166,9 @@ describe("app input", () => {
     app.renderNow();
 
     assert.match(screenText(app), /发送失败/);
+    assert.match(screenText(app), /hi/, "the failed draft is restored instead of dropped");
 
+    terminal.feed("\x15"); // Editor ctrl+u clears the restored draft before typing /quit
     terminal.type("/quit");
     terminal.pressEnter();
     assert.equal((await exit).code, 0);
@@ -336,7 +338,7 @@ describe("app exit", () => {
     await quit(harness);
   });
 
-  it("interrupts a running turn on the first Ctrl+C and exits on the second", async () => {
+  it("interrupts a running turn on Ctrl+C and never exits while it runs", async () => {
     const harness = await makeApp();
 
     harness.backend.emit({ type: "turn-started", threadId: THREAD.threadId, turnId: "turn-7" });
@@ -349,7 +351,12 @@ describe("app exit", () => {
 
     harness.clock.advance(500);
     harness.terminal.feed("\x03");
-    assert.equal((await harness.exit).code, 0);
+    await flush();
+    assert.deepEqual(harness.backend.interrupted, ["turn-7"], "the 1.5s debounce swallows the repeat");
+    assert.equal(harness.backend.shutdownCalls, 0, "Ctrl+C during a Turn never quits");
+    assert.equal(harness.terminal.started, true);
+
+    await quit(harness);
   });
 
   it("clears the spinner and exits when the backend dies mid-turn", async () => {

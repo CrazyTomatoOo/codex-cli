@@ -8,10 +8,14 @@ import type {
   BackendClient,
   BackendEvent,
   BackendEventListener,
+  StartTurnInput,
+  SteerTurnInput,
   StreamItem,
   ThreadStartInfo,
   TurnTerminalStatus,
 } from "./backend.js";
+import { BackendRequestError } from "./backend.js";
+import { buildUserInput } from "./user-input.js";
 import type { SupervisorExit } from "./process-supervisor.js";
 
 /**
@@ -130,20 +134,39 @@ export class CodexBackend implements BackendClient {
     return info;
   }
 
-  async startTurn(input: { text: string }): Promise<{ turnId: string }> {
+  async startTurn(input: StartTurnInput): Promise<{ turnId: string }> {
     if (this.threadId === undefined) {
       throw new Error("cannot start a turn: no thread has been started yet");
     }
     const params: v2.TurnStartParams = {
       threadId: this.threadId,
-      input: [{ type: "text", text: input.text, text_elements: [] }],
+      input: (input.input ?? buildUserInput(input.text)) as v2.TurnStartParams["input"],
     };
+    if (input.clientUserMessageId !== undefined) params.clientUserMessageId = input.clientUserMessageId;
     const response = await this.rpc.request("turn/start", params);
     const turnId = asString(childRecord(response, "turn")?.id);
     if (turnId === undefined) {
       throw new Error("turn/start response has no turn.id");
     }
     return { turnId };
+  }
+
+  async steerTurn(input: SteerTurnInput): Promise<{ turnId: string }> {
+    if (this.threadId === undefined) {
+      throw new Error("cannot steer a turn: no thread has been started yet");
+    }
+    const params: v2.TurnSteerParams = {
+      threadId: this.threadId,
+      expectedTurnId: input.expectedTurnId,
+      clientUserMessageId: input.clientUserMessageId,
+      input: input.input as v2.TurnSteerParams["input"],
+    };
+    try {
+      const response = await this.rpc.request("turn/steer", params);
+      return { turnId: asString(childRecord(response, "turnId")) ?? input.expectedTurnId };
+    } catch (error) {
+      throw toBackendRequestError(error);
+    }
   }
 
   async interruptTurn(turnId: string): Promise<void> {
@@ -221,13 +244,24 @@ export class CodexBackend implements BackendClient {
         const turnId = asString(turn?.id);
         const status = asString(turn?.status);
         if (turnId === undefined || !isTerminalTurnStatus(status)) return;
-        const errorMessage = asString(childRecord(turn, "error")?.message);
+        const errorRecord = childRecord(turn, "error");
+        const errorMessage = asString(errorRecord?.message);
+        const codexErrorInfo = formatErrorInfo(errorRecord?.codexErrorInfo);
+        const additionalDetails = asString(errorRecord?.additionalDetails);
+        const errorDetails =
+          codexErrorInfo === undefined && additionalDetails === undefined
+            ? undefined
+            : {
+                ...(codexErrorInfo === undefined ? {} : { codexErrorInfo }),
+                ...(additionalDetails === undefined ? {} : { additionalDetails }),
+              };
         this.emit({
           type: "turn-completed",
           threadId,
           turnId,
           status,
           ...(errorMessage === undefined ? {} : { errorMessage }),
+          ...(errorDetails === undefined ? {} : { errorDetails }),
         });
         return;
       }
@@ -258,6 +292,11 @@ export class CodexBackend implements BackendClient {
         this.emit({ type: "error", message, willRetry: params.willRetry === true });
         return;
       }
+      case "thread/compacted": {
+        const turnId = asString(params.turnId);
+        if (turnId !== undefined) this.emit({ type: "thread-compacted", threadId, turnId });
+        return;
+      }
       default:
         // Unknown and not-yet-rendered notifications (plan, token usage, reasoning, …) are
         // ignored on purpose; later tickets subscribe to them.
@@ -286,7 +325,8 @@ export function mapItem(rawItem: unknown): StreamItem | undefined {
     case "userMessage": {
       const parts = asArray(item.content) ?? [];
       const text = parts.map((part) => asString(asRecord(part)?.text) ?? "").join("");
-      return { kind: "user-message", id, text };
+      const clientId = asString(item.clientId);
+      return { kind: "user-message", id, text, ...(clientId === undefined ? {} : { clientId }) };
     }
     case "agentMessage":
       return { kind: "agent-message", id, text: asString(item.text) ?? "" };
@@ -350,4 +390,22 @@ export function formatSandboxPolicy(value: unknown): string | null {
 
 function isTerminalTurnStatus(status: string | undefined): status is TurnTerminalStatus {
   return status === "completed" || status === "interrupted" || status === "failed";
+}
+
+/** `TurnError.codexErrorInfo` is an open string-or-object union: keep its wire form readable. */
+function formatErrorInfo(value: unknown): string | undefined {
+  const plain = asString(value);
+  if (plain !== undefined) return plain;
+  if (value === undefined || value === null) return undefined;
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Maps protocol errors onto the domain error the UI classifies on. */
+export function toBackendRequestError(error: unknown): unknown {
+  if (error instanceof RpcError) return new BackendRequestError(error.code, error.message, error.data);
+  return error;
 }
