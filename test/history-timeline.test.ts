@@ -158,6 +158,8 @@ describe("HistoryTimeline settled rendering", () => {
 
     assert.match(screen, /修改 2 个文件/);
     assert.match(screen, /src\/a\.ts/);
+    assert.match(screen, /- removed/, "restored fileChanges render the real diff rows, not settled stats");
+    assert.match(screen, /A src\/b\.ts \+1 .*新增文件/);
     assert.match(screen, /filesystem\/read_file/);
     assert.match(screen, /pi-tui scrollview/);
     assert.match(screen, /上下文已压缩/);
