@@ -151,6 +151,16 @@ export class HistoryTimeline implements Component {
     for (const view of this.turnViews) view.invalidate();
   }
 
+  /**
+   * Rebuilds the Turn views from the `SessionStore` without moving the viewport. Used by the
+   * read-only reconnect refresh (A1), where new items were merged into the data layer and the
+   * mounted views must pick them up.
+   */
+  refresh(): void {
+    this.rebuildViews({ slice: false });
+    this.requestRender();
+  }
+
   get isLoadingMore(): boolean {
     return this.loading;
   }

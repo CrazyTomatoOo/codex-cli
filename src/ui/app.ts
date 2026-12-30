@@ -2041,13 +2041,15 @@ class TuiApp implements App {
     this.turns.clearActive();
     this.stopSpinner();
     this.updateFooter({ activity: "idle", transient: null });
-    // A read-only session stays read-only: only the paging refresh, never `thread/resume`.
+    const threadId = this.currentThread.threadId;
+    if (threadId === "") return;
+    // A read-only session stays read-only: only the paging refresh, never `thread/resume`
+    // (`reconnect-and-retry.md` §2 "只读会话视图断连").
     if (this.readOnly) {
+      await this.refreshReadOnlyHistory(context.backend, threadId);
       this.requestRender();
       return;
     }
-    const threadId = this.currentThread.threadId;
-    if (threadId === "") return;
     let resumeStatus: string | null = null;
 
     try {
@@ -2087,6 +2089,49 @@ class TuiApp implements App {
    * Authoritative reconciliation: converge local spinners, reconcile optimistic steer cards,
    * backfill the disconnect window's items and re-claim a still-running Turn (§3.2/§3.3).
    */
+  /**
+   * Read-only reconnect (`reconnect-and-retry.md` §2): page the newest two turns with
+   * `thread/turns/list` and merge what the disconnect window produced. It never resumes the
+   * thread, never claims a running Turn and never sends anything.
+   */
+  private async refreshReadOnlyHistory(backend: BackendClient, threadId: string): Promise<void> {
+    const page = await backend.request("thread/turns/list", {
+      threadId,
+      limit: 2,
+      sortDirection: "desc",
+      itemsView: "full",
+    });
+    const serverTurns = asArray(asRecord(page)?.data) ?? [];
+    let changed = false;
+
+    for (const rawTurn of [...serverTurns].reverse()) {
+      const turnId = asString(asRecord(rawTurn)?.id);
+      if (turnId === undefined) continue;
+      if (this.session.getTurn(turnId) === undefined) changed = true;
+      this.ensureSessionTurn(threadId, rawTurn);
+    }
+    for (const rawTurn of serverTurns) {
+      const turn = asRecord(rawTurn);
+      const turnId = asString(turn?.id);
+      if (turnId === undefined) continue;
+      for (const rawItem of asArray(turn?.items) ?? []) {
+        const itemId = asString(asRecord(rawItem)?.id);
+        if (itemId === undefined) continue;
+        const known = this.session.getTurn(turnId)?.items.some((item) => item.id === itemId) ?? false;
+        if (known) continue;
+        try {
+          this.session.applyNotification("item/completed", { threadId, turnId, item: rawItem });
+        } catch {
+          // A malformed item must not fail the whole refresh attempt.
+          backend.log(`# reconnect: skipped malformed refresh item in ${turnId}`);
+          continue;
+        }
+        changed = true;
+      }
+    }
+    if (changed) this.historyTimeline?.refresh();
+  }
+
   private async reconcileAfterReconnect(
     backend: BackendClient,
     threadId: string,

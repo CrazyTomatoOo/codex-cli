@@ -556,6 +556,59 @@ describe("app reconnect restore edge cases", () => {
     await quit(harness);
   });
 
+  it("refreshes a read-only session's history from thread/turns/list after reconnect (A1)", async () => {
+    const harness = await makeApp();
+    harness.backend.resumeError = new RpcError(-32600, "thread already has an active writer");
+    const readOnlyPage = (items: readonly Record<string, unknown>[]): Record<string, unknown> => ({
+      data: [{ id: "t1", status: "completed", itemsView: "full", items, error: null, startedAt: 1, completedAt: 2 }],
+      nextCursor: null,
+      backwardsCursor: null,
+    });
+    harness.backend.respond(
+      "thread/turns/list",
+      readOnlyPage([
+        { type: "userMessage", id: "t1-user", clientId: null, content: [{ type: "text", text: "READONLY CONTENT", text_elements: [] }] },
+      ]),
+    );
+    harness.terminal.type(`/resume ${THREAD.threadId}`);
+    harness.terminal.pressEnter();
+    await flush();
+    await flush();
+    harness.app.renderNow();
+    harness.terminal.type("2"); // read-only view
+    await flush();
+    await flush();
+    harness.app.renderNow();
+    assert.match(screenText(harness.app), /只读模式 · 仅供浏览历史/);
+    assert.equal(harness.backend.resumeCalls.length, 1);
+
+    // The server kept working during the disconnect: the refresh page now has an answer.
+    harness.backend.respond(
+      "thread/turns/list",
+      readOnlyPage([
+        { type: "userMessage", id: "t1-user", clientId: null, content: [{ type: "text", text: "READONLY CONTENT", text_elements: [] }] },
+        { type: "agentMessage", id: "t1-agent", text: "ANSWER DURING DISCONNECT" },
+      ]),
+    );
+    await reconnect(harness);
+
+    assert.equal(harness.backend.resumeCalls.length, 1, "still no thread/resume in a read-only session");
+    const paging = harness.backend.requests.filter((request) => request.method === "thread/turns/list");
+    assert.deepEqual(paging.at(-1)?.params, {
+      threadId: THREAD.threadId,
+      limit: 2,
+      sortDirection: "desc",
+      itemsView: "full",
+    });
+    const text = screenText(harness.app);
+    assert.match(text, /ANSWER DURING DISCONNECT/, "the disconnect window's items are merged into history");
+    assert.match(text, /READONLY CONTENT/, "the already loaded item is not duplicated away");
+    assert.equal((text.match(/READONLY CONTENT/g) ?? []).length, 1, "the refresh never duplicates loaded items");
+    assert.match(text, /只读模式 · 仅供浏览历史/, "the session stays read-only");
+
+    await quit(harness);
+  });
+
   it("keeps the timeline as a snapshot and offers a new session when the thread is gone", async () => {
     const harness = await makeApp();
     harness.backend.emit({ type: "turn-started", threadId: THREAD.threadId, turnId: "turn-9" });
