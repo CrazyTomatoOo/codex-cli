@@ -2,6 +2,7 @@ import { Markdown } from "@earendil-works/pi-tui";
 
 import { bold } from "../../render/styles.js";
 import { createMarkdownThemeFrom } from "../../render/palette.js";
+import { createHighlightCode } from "../../render/highlight.js";
 import type { Theme } from "../../render/palette.js";
 import { BaseCard, type BaseCardOptions, type FullViewDocument } from "./base-card.js";
 import { wrapPlainLines } from "./card-text.js";
@@ -140,13 +141,20 @@ export interface PlanTextCardOptions extends Omit<BaseCardOptions, "autoOpen"> {
 
 /** A plain-text `{type:"plan", text}` item renders as a Markdown text card (spec §5). */
 export class PlanTextCard extends BaseCard {
-  private readonly source: string;
-  private readonly markdown: Markdown;
+  private source: string;
+  private markdown: Markdown;
 
   constructor(options: PlanTextCardOptions) {
     super({ ...options, autoOpen: () => false });
     this.source = options.text;
-    this.markdown = new Markdown(options.text, 0, 0, createMarkdownThemeFrom(options.context.theme));
+    this.markdown = new Markdown(options.text, 0, 0, createMarkdownThemeFrom(options.context.theme, { highlightCode: createHighlightCode(options.context.theme) }));
+  }
+
+  setText(text: string): void {
+    if (text === this.source) return;
+    this.source = text;
+    this.markdown = new Markdown(text, 0, 0, createMarkdownThemeFrom(this.context.theme, { highlightCode: createHighlightCode(this.context.theme) }));
+    this.contentChanged();
   }
 
   protected override headerLeft(): string {

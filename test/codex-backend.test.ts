@@ -326,9 +326,6 @@ describe("CodexBackend turn lifecycle", () => {
     const { transport, events, info } = await startedBackend();
 
     for (const [method, params] of [
-      ["turn/plan/updated", { threadId: info.threadId, turnId: "turn-1", explanation: null, plan: [{ step: "x", status: "pending" }] }],
-      ["thread/tokenUsage/updated", { threadId: info.threadId, turnId: "turn-1", tokenUsage: { total: {}, last: {}, modelContextWindow: 1 } }],
-      ["item/reasoning/summaryTextDelta", { threadId: info.threadId, turnId: "turn-1", itemId: "r", delta: "think", summaryIndex: 0 }],
       ["serverRequest/resolved", { threadId: info.threadId, requestId: 0 }],
       ["deprecationNotice", { summary: "x", details: null }],
       ["someFutureNotification", { anything: true }],

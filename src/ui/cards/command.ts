@@ -1,10 +1,10 @@
 import { OutputAccumulator } from "../../backend/output-buffer.js";
 import { densitySpec } from "../density.js";
 import { BaseCard, type BaseCardOptions, type FullViewDocument } from "./base-card.js";
-import { splitPlainLines, visualTail } from "./card-text.js";
+import { visualTail } from "./card-text.js";
 import type { Theme } from "../../render/palette.js";
 
-export type CommandStatus = "inProgress" | "completed" | "failed" | "declined";
+export type CommandStatus = "inProgress" | "completed" | "failed" | "declined" | "interrupted";
 
 export interface CommandCardOptions extends Omit<BaseCardOptions, "autoOpen"> {
   readonly command: string;
@@ -139,6 +139,8 @@ export class CommandCard extends BaseCard {
       }
       case "declined":
         return theme.muted("⊘ declined");
+      case "interrupted":
+        return theme.muted("◼ 已中断");
       case "completed":
       default: {
         const duration = this.durationMs === null ? "完成" : formatDuration(this.durationMs);

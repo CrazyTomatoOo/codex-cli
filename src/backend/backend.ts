@@ -20,11 +20,73 @@ export interface ThreadStartInfo {
   readonly modelProvider?: string | null;
 }
 
-/** The parts of a protocol item the first vertical slice renders. */
+/** Inline MCP image payload, preserved verbatim for the media slice (ticket #22). */
+export interface McpImagePayload {
+  readonly data: string;
+  readonly mimeType: string;
+}
+
+export type CommandExecutionStatus = "inProgress" | "completed" | "failed" | "declined";
+
+/**
+ * The parts of a protocol item the timeline renders.
+ *
+ * `raw` carries the original protocol item for the session data layer; the typed fields are
+ * the render-ready projection. User/agent items keep their original shape unchanged.
+ */
 export type StreamItem =
   | { readonly kind: "user-message"; readonly id: string; readonly text: string }
   | { readonly kind: "agent-message"; readonly id: string; readonly text: string }
-  | { readonly kind: "other"; readonly id: string; readonly itemType: string };
+  | {
+      readonly kind: "reasoning";
+      readonly id: string;
+      readonly summary: readonly string[];
+      readonly content: readonly string[];
+      readonly raw: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly kind: "command";
+      readonly id: string;
+      readonly command: string;
+      readonly cwd: string | null;
+      readonly status: CommandExecutionStatus;
+      readonly aggregatedOutput: string;
+      readonly exitCode: number | null;
+      readonly durationMs: number | null;
+      readonly raw: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly kind: "mcp";
+      readonly id: string;
+      readonly server: string;
+      readonly tool: string;
+      readonly status: "inProgress" | "completed" | "failed";
+      readonly arguments: unknown;
+      readonly resultText: string;
+      readonly images: readonly McpImagePayload[];
+      readonly errorMessage: string | null;
+      readonly durationMs: number | null;
+      readonly raw: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly kind: "web-search";
+      readonly id: string;
+      readonly query: string;
+      readonly results: readonly unknown[] | null;
+      readonly raw: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly kind: "plan-text";
+      readonly id: string;
+      readonly text: string;
+      readonly raw: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly kind: "other";
+      readonly id: string;
+      readonly itemType: string;
+      readonly raw?: Readonly<Record<string, unknown>>;
+    };
 
 export type TurnTerminalStatus = "completed" | "interrupted" | "failed";
 
@@ -37,6 +99,8 @@ export type BackendEvent =
       readonly turnId: string;
       readonly status: TurnTerminalStatus;
       readonly errorMessage?: string;
+      /** Extra diagnostics (codexErrorInfo / additionalDetails) for the error card. */
+      readonly errorDetails?: string;
     }
   | { readonly type: "item-started"; readonly threadId: string; readonly turnId: string; readonly item: StreamItem }
   | { readonly type: "item-completed"; readonly threadId: string; readonly turnId: string; readonly item: StreamItem }
@@ -47,6 +111,53 @@ export type BackendEvent =
       readonly itemId: string;
       readonly delta: string;
     }
+  | {
+      readonly type: "reasoning-summary-part";
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly itemId: string;
+      readonly summaryIndex: number;
+    }
+  | {
+      readonly type: "reasoning-summary-delta";
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly itemId: string;
+      readonly summaryIndex: number;
+      readonly delta: string;
+    }
+  | {
+      readonly type: "reasoning-text-delta";
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly itemId: string;
+      readonly contentIndex: number;
+      readonly delta: string;
+    }
+  | {
+      readonly type: "command-output-delta";
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly itemId: string;
+      readonly delta: string;
+    }
+  | {
+      readonly type: "plan-updated";
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly explanation: string | null;
+      readonly steps: readonly {
+        readonly step: string;
+        readonly status: "pending" | "inProgress" | "completed";
+      }[];
+    }
+  | {
+      readonly type: "token-usage";
+      readonly threadId: string;
+      readonly usedTokens: number;
+      readonly totalTokens: number;
+    }
+  | { readonly type: "compacted"; readonly threadId: string }
   | { readonly type: "warning"; readonly message: string }
   | { readonly type: "error"; readonly message: string; readonly willRetry: boolean }
   | {

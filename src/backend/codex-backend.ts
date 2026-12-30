@@ -2,7 +2,7 @@ import type { Readable } from "node:stream";
 
 import { type Clock } from "../clock.js";
 import { RpcClient, RpcError, type InitializeResult, type ServerNotification } from "../protocol/rpc-client.js";
-import { asArray, asRecord, asString, childRecord } from "../protocol/parse.js";
+import { asArray, asNumber, asRecord, asString, childRecord } from "../protocol/parse.js";
 import type { v2 } from "../protocol/generated/index.js";
 import type {
   BackendClient,
@@ -250,13 +250,16 @@ export class CodexBackend implements BackendClient {
         const turnId = asString(turn?.id);
         const status = asString(turn?.status);
         if (turnId === undefined || !isTerminalTurnStatus(status)) return;
-        const errorMessage = asString(childRecord(turn, "error")?.message);
+        const error = childRecord(turn, "error");
+        const errorMessage = asString(error?.message);
+        const errorDetails = formatTurnErrorDetails(error);
         this.emit({
           type: "turn-completed",
           threadId,
           turnId,
           status,
           ...(errorMessage === undefined ? {} : { errorMessage }),
+          ...(errorDetails === undefined ? {} : { errorDetails }),
         });
         return;
       }
@@ -276,6 +279,64 @@ export class CodexBackend implements BackendClient {
         this.emit({ type: "agent-message-delta", threadId, turnId, itemId, delta });
         return;
       }
+      case "item/reasoning/summaryPartAdded": {
+        const itemId = asString(params.itemId);
+        const turnId = asString(params.turnId);
+        const summaryIndex = asNumber(params.summaryIndex);
+        if (itemId === undefined || turnId === undefined || summaryIndex === undefined) return;
+        this.emit({ type: "reasoning-summary-part", threadId, turnId, itemId, summaryIndex });
+        return;
+      }
+      case "item/reasoning/summaryTextDelta": {
+        const itemId = asString(params.itemId);
+        const turnId = asString(params.turnId);
+        const summaryIndex = asNumber(params.summaryIndex);
+        const delta = asString(params.delta);
+        if (itemId === undefined || turnId === undefined || summaryIndex === undefined || delta === undefined) return;
+        this.emit({ type: "reasoning-summary-delta", threadId, turnId, itemId, summaryIndex, delta });
+        return;
+      }
+      case "item/reasoning/textDelta": {
+        const itemId = asString(params.itemId);
+        const turnId = asString(params.turnId);
+        const contentIndex = asNumber(params.contentIndex);
+        const delta = asString(params.delta);
+        if (itemId === undefined || turnId === undefined || contentIndex === undefined || delta === undefined) return;
+        this.emit({ type: "reasoning-text-delta", threadId, turnId, itemId, contentIndex, delta });
+        return;
+      }
+      case "item/commandExecution/outputDelta": {
+        const itemId = asString(params.itemId);
+        const turnId = asString(params.turnId);
+        const delta = asString(params.delta);
+        if (itemId === undefined || turnId === undefined || delta === undefined) return;
+        this.emit({ type: "command-output-delta", threadId, turnId, itemId, delta });
+        return;
+      }
+      case "turn/plan/updated": {
+        const turnId = asString(params.turnId);
+        if (turnId === undefined) return;
+        const steps = (asArray(params.plan) ?? []).flatMap((entry) => {
+          const step = asString(asRecord(entry)?.step);
+          const status = asString(asRecord(entry)?.status);
+          if (step === undefined) return [];
+          return [{ step, status: status === "inProgress" || status === "completed" ? status : "pending" } as const];
+        });
+        this.emit({ type: "plan-updated", threadId, turnId, explanation: asString(params.explanation) ?? null, steps });
+        return;
+      }
+      case "thread/tokenUsage/updated": {
+        const usage = childRecord(params, "tokenUsage");
+        const totals = childRecord(usage, "total") ?? childRecord(usage, "last");
+        const usedTokens = asNumber(totals?.totalTokens);
+        const totalTokens = asNumber(usage?.modelContextWindow);
+        if (usedTokens === undefined || totalTokens === undefined || totalTokens <= 0) return;
+        this.emit({ type: "token-usage", threadId, usedTokens, totalTokens });
+        return;
+      }
+      case "thread/compacted":
+        this.emit({ type: "compacted", threadId });
+        return;
       case "warning": {
         const message = asString(params.message);
         if (message !== undefined) this.emit({ type: "warning", message });
@@ -310,6 +371,7 @@ export function mapItem(rawItem: unknown): StreamItem | undefined {
   const item = asRecord(rawItem);
   const id = asString(item?.id);
   if (item === undefined || id === undefined) return undefined;
+  const raw: Readonly<Record<string, unknown>> = item;
 
   switch (item.type) {
     case "userMessage": {
@@ -319,9 +381,95 @@ export function mapItem(rawItem: unknown): StreamItem | undefined {
     }
     case "agentMessage":
       return { kind: "agent-message", id, text: asString(item.text) ?? "" };
+    case "reasoning":
+      return {
+        kind: "reasoning",
+        id,
+        summary: stringArray(item.summary),
+        content: stringArray(item.content),
+        raw,
+      };
+    case "commandExecution":
+      return {
+        kind: "command",
+        id,
+        command: asString(item.command) ?? "",
+        cwd: asString(item.cwd) ?? null,
+        status: asCommandStatus(item.status),
+        aggregatedOutput: asString(item.aggregatedOutput) ?? "",
+        exitCode: asNumber(item.exitCode) ?? null,
+        durationMs: asNumber(item.durationMs) ?? null,
+        raw,
+      };
+    case "mcpToolCall": {
+      const result = extractMcpResult(item.result);
+      return {
+        kind: "mcp",
+        id,
+        server: asString(item.server) ?? "",
+        tool: asString(item.tool) ?? "",
+        status: asMcpStatus(item.status),
+        arguments: item.arguments,
+        resultText: result.text,
+        images: result.images,
+        errorMessage: asString(childRecord(item, "error")?.message) ?? null,
+        durationMs: asNumber(item.durationMs) ?? null,
+        raw,
+      };
+    }
+    case "webSearch":
+      return {
+        kind: "web-search",
+        id,
+        query: asString(item.query) ?? "",
+        results: asArray(item.results) ?? null,
+        raw,
+      };
+    case "plan":
+      return { kind: "plan-text", id, text: asString(item.text) ?? "", raw };
     default:
-      return { kind: "other", id, itemType: asString(item.type) ?? "unknown" };
+      return { kind: "other", id, itemType: asString(item.type) ?? "unknown", raw };
   }
+}
+
+function stringArray(value: unknown): readonly string[] {
+  return (asArray(value) ?? []).flatMap((entry) => {
+    const text = asString(entry);
+    return text === undefined ? [] : [text];
+  });
+}
+
+function asCommandStatus(value: unknown): "inProgress" | "completed" | "failed" | "declined" {
+  const status = asString(value);
+  return status === "completed" || status === "failed" || status === "declined" ? status : "inProgress";
+}
+
+function asMcpStatus(value: unknown): "inProgress" | "completed" | "failed" {
+  const status = asString(value);
+  return status === "completed" || status === "failed" ? status : "inProgress";
+}
+
+/** `McpToolCallResult.content` → text preview + inline image payloads preserved for #22. */
+function extractMcpResult(value: unknown): {
+  readonly text: string;
+  readonly images: readonly { readonly data: string; readonly mimeType: string }[];
+} {
+  const content = asArray(asRecord(value)?.content) ?? [];
+  const texts: string[] = [];
+  const images: { data: string; mimeType: string }[] = [];
+
+  for (const entry of content) {
+    const record = asRecord(entry);
+    const type = asString(record?.type);
+    if (type === "text") {
+      const text = asString(record?.text);
+      if (text !== undefined) texts.push(text);
+    } else if (type === "image") {
+      const data = asString(record?.data);
+      if (data !== undefined) images.push({ data, mimeType: asString(record?.mimeType) ?? "image/png" });
+    }
+  }
+  return { text: texts.join("\n"), images };
 }
 
 /** Parses a `thread/start` response leniently, backfilling the effective configuration. */
@@ -381,6 +529,23 @@ export function formatSandboxPolicy(value: unknown): string | null {
     default:
       return type;
   }
+}
+
+/** `codexErrorInfo` + `additionalDetails`, as the error card's expandable diagnostics. */
+function formatTurnErrorDetails(error: Record<string, unknown> | undefined): string | undefined {
+  if (error === undefined) return undefined;
+  const parts: string[] = [];
+  const additional = asString(error.additionalDetails);
+  if (additional !== undefined && additional !== "") parts.push(additional);
+  const info = error.codexErrorInfo;
+  if (info !== undefined && info !== null) {
+    try {
+      parts.push(`codexErrorInfo: ${JSON.stringify(info)}`);
+    } catch {
+      parts.push(`codexErrorInfo: ${String(info)}`);
+    }
+  }
+  return parts.length === 0 ? undefined : parts.join("\n");
 }
 
 function isTerminalTurnStatus(status: string | undefined): status is TurnTerminalStatus {

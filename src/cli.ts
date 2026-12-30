@@ -178,6 +178,8 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<nu
     gitBranch: deps.gitBranch === undefined ? await readGitBranch(cwd) : deps.gitBranch,
     startupNotices:
       gate.warning === undefined ? [] : [{ level: "warning", text: gate.warning }],
+    tuiConfig: loadedConfig.config,
+    configHome,
   });
 
   const exit = await app.start();

@@ -19,17 +19,44 @@ import type { BackendClient, BackendEvent, StreamItem, ThreadStartInfo } from ".
 import { HistoryPager, type RestoreOutcome } from "../backend/history-pager.js";
 import { SessionStore } from "../backend/session-store.js";
 import { type Clock, systemClock, type TimerId } from "../clock.js";
-import { createMarkdownTheme } from "../render/markdown-theme.js";
-import { type Palette, defaultPalette, dim } from "../render/styles.js";
+import {
+  DEFAULT_TUI_CONFIG,
+  writeTuiConfig,
+  type CardStyle,
+  type ContextIndicator,
+  type TuiConfig,
+} from "../config/toml-config.js";
+import { createHighlightCode } from "../render/highlight.js";
+import { BUILTIN_THEME_NAMES, type Theme } from "../render/palette.js";
+import {
+  DENSITY_LABELS,
+  isDensityPreset,
+  nextDensity,
+  type DensityPreset,
+} from "./density.js";
+import { type Palette, dim } from "../render/styles.js";
+import { createCardContext, type CardContext, type FullViewDocument } from "./cards/base-card.js";
+import { CommandCard } from "./cards/command.js";
+import { ErrorCard } from "./cards/error.js";
 import { AssistantMarkdownCard } from "./cards/assistant-markdown.js";
+import { McpCard } from "./cards/mcp.js";
 import { NoticeCard } from "./cards/notice-line.js";
+import { PlanCard, PlanTextCard } from "./cards/plan.js";
+import { ReasoningCard } from "./cards/reasoning.js";
 import { UserMessageCard } from "./cards/user-message.js";
-import { Footer, type DensityPreset, type FooterActivity } from "./footer.js";
+import { WebSearchCard } from "./cards/web-search.js";
+import { Footer, type FooterActivity, type FooterState } from "./footer.js";
+import type { PlanSummary, RateWindowSummary } from "./footer-segments.js";
 import { HistoryTimeline } from "./history-timeline.js";
 import { ConflictDialog, type ConflictChoice, type ConflictVariant } from "./overlays/conflict-dialog.js";
+import { FullViewOverlay } from "./overlays/full-view.js";
 import { SessionPicker } from "./overlays/session-picker.js";
+import { ThemePickerOverlay, type ThemePickerItem } from "./overlays/theme-picker.js";
+import { PinStore } from "./pins.js";
+import { RateLimitPoller } from "./rate-limits.js";
 import { ReadOnlyBanner } from "./read-only-banner.js";
 import { findSlashCommand, isQuitCommand, parseSlashCommand } from "./slash-commands.js";
+import { ThemeManager } from "../render/theme-manager.js";
 
 /**
  * The TUI shell: assembly, input routing, streaming projection and shutdown ordering.
@@ -61,6 +88,10 @@ export interface CreateAppOptions {
   gitBranch?: string | null;
   startupNotices?: readonly StartupNotice[];
   palette?: Palette;
+  /** Resolved `$CODEX_HOME/tui.toml`; omitted means the default tokyo/framed/standard set. */
+  tuiConfig?: TuiConfig;
+  /** When set, appearance switches are written back to `$CODEX_HOME/tui.toml`. */
+  configHome?: string;
   /** Window for the idle double-Ctrl+C exit, default 2000ms. */
   doubleCtrlCWindowMs?: number;
 }
@@ -90,6 +121,27 @@ class TuiApp implements App {
   private readonly options: CreateAppOptions;
   private readonly clock: Clock;
   private readonly palette: Palette;
+  private readonly themeManager: ThemeManager;
+  private readonly tuiConfig: TuiConfig;
+  private readonly configHome: string | undefined;
+  private readonly pins = new PinStore();
+  private readonly cardContext: CardContext;
+  private readonly structuredCards = new Map<string, Component>();
+  private readonly commandCards = new Map<string, CommandCard>();
+  private readonly reasoningCards = new Map<string, ReasoningCard>();
+  private readonly mcpCards = new Map<string, McpCard>();
+  private readonly webSearchCards = new Map<string, WebSearchCard>();
+  private readonly planTextCards = new Map<string, PlanTextCard>();
+  private ratePoller: RateLimitPoller;
+  private density: DensityPreset;
+  private cardStyle: CardStyle;
+  private contextIndicator: ContextIndicator;
+  private activePlanCard: PlanCard | undefined;
+  private activePlanTurnId: string | null = null;
+  private themePickerOverlay: OverlayHandle | undefined;
+  private themePickerInstance: ThemePickerOverlay | undefined;
+  private fullViewOverlay: OverlayHandle | undefined;
+  private fullViewInstance: FullViewOverlay | undefined;
   private readonly doubleCtrlWindowMs: number;
   private readonly tui: TuiAltScreen;
   private readonly editor: Editor;
@@ -122,7 +174,20 @@ class TuiApp implements App {
   constructor(options: CreateAppOptions) {
     this.options = options;
     this.clock = options.clock ?? systemClock;
-    this.palette = options.palette ?? defaultPalette;
+    this.tuiConfig = options.tuiConfig ?? DEFAULT_TUI_CONFIG;
+    this.configHome = options.configHome;
+    this.themeManager = new ThemeManager({
+      theme: this.tuiConfig.appearance.theme,
+      themes: this.tuiConfig.themes,
+    });
+    this.palette = options.palette ?? this.themeManager.theme;
+    this.density = this.tuiConfig.appearance.defaultDensity;
+    this.cardStyle = this.tuiConfig.appearance.cardStyle;
+    this.contextIndicator = this.tuiConfig.appearance.contextIndicator;
+    this.ratePoller = new RateLimitPoller({
+      request: () => this.options.backend.request("account/rateLimits/read"),
+      onUpdate: (windows) => this.updateFooter({ rateLimits: windows }),
+    });
     this.doubleCtrlWindowMs = options.doubleCtrlCWindowMs ?? 2_000;
 
     const info = options.threadInfo;
@@ -152,9 +217,21 @@ class TuiApp implements App {
         branch: options.gitBranch ?? null,
         threadId: info.threadId,
         activity: "idle",
-        density: "standard",
+        density: this.density,
+        contextIndicator: this.contextIndicator,
       },
+      { theme: this.themeManager.theme, onDensityClick: () => this.cycleDensity() },
     );
+
+    this.cardContext = createCardContext({
+      density: this.density,
+      cardStyle: this.cardStyle,
+      theme: this.themeManager.theme,
+      themeVersion: this.themeManager.version,
+      pins: this.pins,
+      requestRender: () => this.requestRender(),
+      openFullView: (document) => this.openFullView(document),
+    });
 
     this.scroll = new ScrollView(this.timeline, { follow: "end", primary: true, scrollbar: "always" });
 
@@ -215,6 +292,10 @@ class TuiApp implements App {
   private readonly handleInput: TuiInputListener = (data) => {
     if (matchesKey(data, "ctrl+c")) {
       this.handleCtrlC();
+      return { consume: true };
+    }
+    if (matchesKey(data, "f5")) {
+      this.cycleDensity();
       return { consume: true };
     }
     // Any other key breaks the "two consecutive presses" reading of the exit gesture.
@@ -295,6 +376,28 @@ class TuiApp implements App {
       if (parsed.args.length === 0) this.requestShutdown(0, "slash-quit");
       return;
     }
+    if (spec.name === "theme") {
+      this.handleThemeCommand(parsed.args);
+      return;
+    }
+    if (spec.name === "card-style") {
+      this.handleCardStyleCommand(parsed.args);
+      return;
+    }
+    if (spec.name === "context-style") {
+      this.handleContextStyleCommand(parsed.args);
+      return;
+    }
+    if (spec.name === "density") {
+      this.handleDensityCommand(parsed.args);
+      return;
+    }
+    if (spec.name === "reset-pins") {
+      const cleared = this.pins.clearAll();
+      this.invalidateTimeline();
+      this.flash(`已清除 ${String(cleared)} 张卡片的固定状态`);
+      return;
+    }
     if (spec.name === "new") {
       void this.startNewSession();
       return;
@@ -354,13 +457,89 @@ class TuiApp implements App {
         }
         this.handleDelta(event.itemId, event.delta);
         return;
+      case "reasoning-summary-part":
+        if (this.session.getTurn(event.turnId) !== undefined) {
+          this.session.applyNotification("item/reasoning/summaryPartAdded", {
+            threadId: event.threadId,
+            turnId: event.turnId,
+            itemId: event.itemId,
+            summaryIndex: event.summaryIndex,
+          });
+        }
+        this.reasoningCards.get(event.itemId)?.partAdded(event.summaryIndex);
+        return;
+      case "reasoning-summary-delta":
+        if (this.session.getTurn(event.turnId) !== undefined) {
+          this.session.applyNotification("item/reasoning/summaryTextDelta", {
+            threadId: event.threadId,
+            turnId: event.turnId,
+            itemId: event.itemId,
+            summaryIndex: event.summaryIndex,
+            delta: event.delta,
+          });
+        }
+        this.reasoningCards.get(event.itemId)?.summaryDelta(event.summaryIndex, event.delta);
+        return;
+      case "reasoning-text-delta":
+        if (this.session.getTurn(event.turnId) !== undefined) {
+          this.session.applyNotification("item/reasoning/textDelta", {
+            threadId: event.threadId,
+            turnId: event.turnId,
+            itemId: event.itemId,
+            contentIndex: event.contentIndex,
+            delta: event.delta,
+          });
+        }
+        this.reasoningCards.get(event.itemId)?.rawDelta(event.delta);
+        return;
+      case "command-output-delta":
+        if (this.session.getTurn(event.turnId) !== undefined) {
+          this.session.applyNotification("item/commandExecution/outputDelta", {
+            threadId: event.threadId,
+            turnId: event.turnId,
+            itemId: event.itemId,
+            delta: event.delta,
+          });
+        }
+        this.commandCards.get(event.itemId)?.appendOutput(event.delta);
+        return;
+      case "plan-updated":
+        this.session.applyNotification("turn/plan/updated", {
+          threadId: event.threadId,
+          turnId: event.turnId,
+          explanation: event.explanation,
+          plan: event.steps,
+        });
+        this.handlePlanUpdated(event);
+        return;
+      case "token-usage":
+        this.updateFooter({
+          contextUsage: { usedTokens: event.usedTokens, totalTokens: event.totalTokens },
+        });
+        return;
+      case "compacted":
+        this.session.applyNotification("thread/compacted", { threadId: event.threadId, turnId: null });
+        this.handleSessionNotice("info", "── 上下文已压缩（compacted）──");
+        return;
       case "warning":
-        this.appendNotice(`⚠ ${event.message}`, this.palette.warn);
+        this.session.applyNotification("warning", { message: event.message });
+        this.handleSessionNotice("warning", `⚠ ${event.message}`);
         return;
       case "error":
+        this.session.applyNotification("error", {
+          error: { message: event.message },
+          willRetry: event.willRetry,
+          threadId: this.session.threadId ?? "",
+          turnId: null,
+        });
         if (event.willRetry) {
-          this.transient = `⚠ ${event.message}`;
-          this.updateFooter({ transient: this.transient });
+          if (this.historyTimeline !== undefined) this.requestRender();
+          else {
+            this.transient = `⚠ ${event.message}`;
+            this.updateFooter({ transient: this.transient });
+          }
+        } else if (this.historyTimeline !== undefined) {
+          this.requestRender();
         } else {
           this.appendNotice(`✗ ${event.message}`, this.palette.error);
         }
@@ -377,13 +556,27 @@ class TuiApp implements App {
     if (this.activeTurnId === event.turnId) this.activeTurnId = null;
     if (this.activeTurnId === null) this.stopSpinner();
     this.transient = null;
-    this.updateFooter({ activity: this.activeTurnId === null ? "idle" : "running", transient: null });
+    this.activePlanTurnId = null;
+    this.activePlanCard = undefined;
+    this.updateFooter({
+      activity: this.activeTurnId === null ? "idle" : "running",
+      transient: null,
+      plan: null,
+    });
 
     if (event.status === "interrupted") {
       this.appendNotice("— Turn 已中断 —", dim);
     } else if (event.status === "failed") {
-      this.appendNotice(`✗ Turn 失败 · ${event.errorMessage ?? "未知错误"}`, this.palette.error);
+      this.appendToTimeline(
+        new ErrorCard({
+          id: `turn-error-${event.turnId}`,
+          context: this.cardContext,
+          message: event.errorMessage ?? "未知错误",
+          details: event.errorDetails ?? "",
+        }),
+      );
     }
+    this.pollRateLimits();
   }
 
   private handleItemStarted(item: StreamItem): void {
@@ -399,6 +592,27 @@ class TuiApp implements App {
         if (item.text !== "") card.setText(item.text);
         return;
       }
+      case "reasoning": {
+        const card = this.ensureReasoningCard(item);
+        card.setSummary(item.summary);
+        card.setRaw(item.content);
+        return;
+      }
+      case "command": {
+        const card = this.ensureCommandCard(item);
+        if (item.aggregatedOutput !== "") card.update({ aggregatedOutput: item.aggregatedOutput });
+        return;
+      }
+      case "mcp": {
+        this.ensureMcpCard(item);
+        return;
+      }
+      case "web-search":
+        this.ensureWebSearchCard(item).setResults(item.results);
+        return;
+      case "plan-text":
+        this.ensurePlanTextCard(item).setText(item.text);
+        return;
       case "other":
         return;
     }
@@ -415,6 +629,33 @@ class TuiApp implements App {
       case "agent-message":
         this.ensureAgentCard(item.id).setText(item.text);
         return;
+      case "reasoning":
+        this.ensureReasoningCard(item).update({ summary: item.summary, content: item.content });
+        return;
+      case "command":
+        this.ensureCommandCard(item).update({
+          status: item.status,
+          exitCode: item.exitCode,
+          durationMs: item.durationMs,
+          aggregatedOutput: item.aggregatedOutput,
+        });
+        return;
+      case "mcp":
+        this.ensureMcpCard(item).update({
+          status: item.status,
+          durationMs: item.durationMs,
+          resultText: item.resultText,
+          images: item.images,
+          errorMessage: item.errorMessage,
+          arguments: item.arguments,
+        });
+        return;
+      case "web-search":
+        this.ensureWebSearchCard(item).setResults(item.results);
+        return;
+      case "plan-text":
+        this.ensurePlanTextCard(item).setText(item.text);
+        return;
       case "other":
         return;
     }
@@ -426,6 +667,99 @@ class TuiApp implements App {
       this.updateFooter({ transient: null });
     }
     this.ensureAgentCard(itemId).append(delta);
+  }
+
+  private ensureReasoningCard(item: Extract<StreamItem, { kind: "reasoning" }>): ReasoningCard {
+    const existing = this.reasoningCards.get(item.id);
+    if (existing !== undefined) return existing;
+    const card = new ReasoningCard({ id: item.id, context: this.cardContext });
+    this.reasoningCards.set(item.id, card);
+    this.structuredCards.set(item.id, card);
+    this.appendToTimeline(card);
+    return card;
+  }
+
+  private ensureCommandCard(item: Extract<StreamItem, { kind: "command" }>): CommandCard {
+    const existing = this.commandCards.get(item.id);
+    if (existing !== undefined) return existing;
+    const card = new CommandCard({
+      id: item.id,
+      context: this.cardContext,
+      command: item.command,
+      status: item.status,
+      exitCode: item.exitCode,
+      durationMs: item.durationMs,
+    });
+    this.commandCards.set(item.id, card);
+    this.structuredCards.set(item.id, card);
+    this.appendToTimeline(card);
+    return card;
+  }
+
+  private ensureMcpCard(item: Extract<StreamItem, { kind: "mcp" }>): McpCard {
+    const existing = this.mcpCards.get(item.id);
+    if (existing !== undefined) return existing;
+    const card = new McpCard({
+      id: item.id,
+      context: this.cardContext,
+      server: item.server,
+      tool: item.tool,
+      arguments: item.arguments,
+      status: item.status,
+      durationMs: item.durationMs,
+      resultText: item.resultText,
+      images: item.images,
+      errorMessage: item.errorMessage,
+    });
+    this.mcpCards.set(item.id, card);
+    this.structuredCards.set(item.id, card);
+    this.appendToTimeline(card);
+    return card;
+  }
+
+  private ensureWebSearchCard(item: Extract<StreamItem, { kind: "web-search" }>): WebSearchCard {
+    const existing = this.webSearchCards.get(item.id);
+    if (existing !== undefined) return existing;
+    const card = new WebSearchCard({ id: item.id, context: this.cardContext, query: item.query, results: item.results });
+    this.webSearchCards.set(item.id, card);
+    this.structuredCards.set(item.id, card);
+    this.appendToTimeline(card);
+    return card;
+  }
+
+  private ensurePlanTextCard(item: Extract<StreamItem, { kind: "plan-text" }>): PlanTextCard {
+    const existing = this.planTextCards.get(item.id);
+    if (existing !== undefined) return existing;
+    const card = new PlanTextCard({ id: item.id, context: this.cardContext, text: item.text });
+    this.planTextCards.set(item.id, card);
+    this.structuredCards.set(item.id, card);
+    this.appendToTimeline(card);
+    return card;
+  }
+
+  private handlePlanUpdated(event: Extract<BackendEvent, { type: "plan-updated" }>): void {
+    if (this.activePlanTurnId !== event.turnId || this.activePlanCard === undefined) {
+      const card = new PlanCard({ id: `plan-${event.turnId}`, context: this.cardContext });
+      this.activePlanCard = card;
+      this.activePlanTurnId = event.turnId;
+      this.appendToTimeline(card);
+    }
+    this.activePlanCard.setPlan({ steps: event.steps, explanation: event.explanation });
+
+    const completed = event.steps.filter((step) => step.status === "completed").length;
+    const current = event.steps.find((step) => step.status === "inProgress")?.step ?? null;
+    this.updateFooter({ plan: { completed, total: event.steps.length, currentStep: current } });
+  }
+
+  /** Warnings/errors go to the store; render them from there in restored sessions. */
+  private handleSessionNotice(kind: "warning" | "error" | "info", text: string): void {
+    if (this.historyTimeline !== undefined) {
+      this.requestRender();
+      return;
+    }
+    const style =
+      kind === "warning" ? this.palette.warn : kind === "error" ? this.palette.error : dim;
+    this.appendNotice(text, style);
   }
 
   private handleBackendExited(expected: boolean, code: number | null, signal: string | null): void {
@@ -447,7 +781,12 @@ class TuiApp implements App {
     const existing = this.agentCards.get(itemId);
     if (existing) return existing;
 
-    const markdown = new Markdown("", 2, 0, createMarkdownTheme(this.palette));
+    const markdown = new Markdown(
+      "",
+      2,
+      0,
+      this.themeManager.markdownTheme({ highlightCode: createHighlightCode(this.themeManager.theme) }),
+    );
     const card = new AssistantMarkdownCard({ markdown, requestRender: () => this.requestRender() });
     this.agentCards.set(itemId, card);
     this.appendToTimeline(card);
@@ -487,19 +826,13 @@ class TuiApp implements App {
     this.startSpinner();
   }
 
-  /** Projects the typed slice of an item event into the session store (full fidelity is #18's). */
+  /** Projects every typed item into the session store; the store is the data single source. */
   private projectLiveItem(
     event: Extract<BackendEvent, { type: "item-started" | "item-completed" }>,
     method: "item/started" | "item/completed",
   ): void {
     if (this.session.getTurn(event.turnId) === undefined) return;
-    const item = event.item;
-    const raw =
-      item.kind === "user-message"
-        ? { type: "userMessage", id: item.id, clientId: null, content: [{ type: "text", text: item.text, text_elements: [] }] }
-        : item.kind === "agent-message"
-          ? { type: "agentMessage", id: item.id, text: item.text }
-          : undefined;
+    const raw = streamItemRaw(event.item);
     if (raw === undefined) return;
     this.session.applyNotification(method, { threadId: event.threadId, turnId: event.turnId, item: raw });
   }
@@ -731,18 +1064,31 @@ class TuiApp implements App {
       threadId: info.threadId,
       activity: "idle",
       transient: null,
+      plan: null,
+      contextUsage: null,
     });
     this.requestRender();
   }
 
   private resetTimeline(): void {
+    this.historyTimeline?.dispose();
+    for (const card of this.commandCards.values()) void card.dispose();
     this.timeline.clear();
     this.userItems.clear();
     this.agentCards.clear();
+    this.structuredCards.clear();
+    this.commandCards.clear();
+    this.reasoningCards.clear();
+    this.mcpCards.clear();
+    this.webSearchCards.clear();
+    this.planTextCards.clear();
+    this.activePlanCard = undefined;
+    this.activePlanTurnId = null;
     this.historyTimeline = undefined;
     this.activeTurnId = null;
     this.stopSpinner();
     this.transient = null;
+    this.footer.update({ plan: null, contextUsage: null });
     this.requestRender();
   }
 
@@ -751,7 +1097,7 @@ class TuiApp implements App {
     const timeline = new HistoryTimeline({
       store: this.session,
       pager: this.pager,
-      palette: this.palette,
+      cardContext: this.cardContext,
       scroll: () => this.scroll,
       requestRender: () => this.requestRender(),
       toast: (message) => this.flash(message),
@@ -780,8 +1126,203 @@ class TuiApp implements App {
     this.spinnerTimer = undefined;
   }
 
-  private updateFooter(patch: Partial<{ transient: string | null; activity: FooterActivity; spinner: string; density: DensityPreset }>): void {
+  private updateFooter(patch: Partial<FooterState>): void {
     this.footer.update(patch);
+    this.requestRender();
+  }
+
+  // ── appearance ─────────────────────────────────────────────────────────────
+
+  private cycleDensity(): void {
+    this.setDensity(nextDensity(this.density));
+  }
+
+  private setDensity(preset: DensityPreset): void {
+    this.density = preset;
+    this.cardContext.density = preset;
+    this.updateFooter({ density: preset });
+    this.invalidateTimeline();
+  }
+
+  private handleDensityCommand(args: readonly string[]): void {
+    const requested = args[0];
+    if (requested === undefined) {
+      this.cycleDensity();
+      return;
+    }
+    if (!isDensityPreset(requested)) {
+      this.flash(`未知密度：${requested}（可选 compact | standard | verbose）`);
+      return;
+    }
+    this.setDensity(requested);
+  }
+
+  private setCardStyle(style: CardStyle): void {
+    this.cardStyle = style;
+    this.cardContext.cardStyle = style;
+    this.invalidateTimeline();
+    void this.persistAppearance();
+  }
+
+  private handleCardStyleCommand(args: readonly string[]): void {
+    const requested = args[0];
+    if (requested !== undefined && requested !== "framed" && requested !== "rail") {
+      this.flash(`未知卡片样式：${requested}（可选 framed | rail）`);
+      return;
+    }
+    const next: CardStyle = requested ?? (this.cardStyle === "framed" ? "rail" : "framed");
+    this.setCardStyle(next);
+    this.flash(`卡片样式：${next === "framed" ? "framed（细边框）" : "rail（左侧色条）"}`);
+  }
+
+  private setContextIndicator(indicator: ContextIndicator): void {
+    this.contextIndicator = indicator;
+    this.updateFooter({ contextIndicator: indicator });
+    void this.persistAppearance();
+  }
+
+  private handleContextStyleCommand(args: readonly string[]): void {
+    const requested = args[0];
+    if (requested !== undefined && requested !== "bar" && requested !== "ring") {
+      this.flash(`未知 context 样式：${requested}（可选 bar | ring）`);
+      return;
+    }
+    const next: ContextIndicator = requested ?? (this.contextIndicator === "bar" ? "ring" : "bar");
+    this.setContextIndicator(next);
+    this.flash(`Context 指示器：${next}`);
+  }
+
+  private handleThemeCommand(args: readonly string[]): void {
+    const requested = args[0];
+    if (requested === undefined) {
+      this.openThemePicker();
+      return;
+    }
+    const result = this.themeManager.setTheme(requested);
+    this.applyTheme();
+    if (result.warning !== undefined) this.flash(result.warning);
+    else this.flash(`主题：${this.themeManager.name}`);
+    void this.persistAppearance();
+  }
+
+  private openThemePicker(): void {
+    if (this.themePickerOverlay !== undefined) return;
+    const overrides = this.options.tuiConfig?.themes ?? {};
+    const names = [...BUILTIN_THEME_NAMES, ...Object.keys(overrides).filter((name) => !BUILTIN_THEME_NAMES.includes(name as never))];
+    const items: ThemePickerItem[] = names.map((name) => ({
+      name,
+      label: THEME_LABELS[name] ?? name,
+      description: BUILTIN_THEME_NAMES.includes(name as never) ? "内置主题" : "自定义主题",
+    }));
+
+    const picker = new ThemePickerOverlay({
+      items,
+      theme: this.themeManager.theme,
+      onPreview: (name) => {
+        this.themeManager.previewTheme(name);
+        this.applyTheme();
+      },
+      onConfirm: (name) => {
+        this.themeManager.previewTheme(name);
+        this.themeManager.commitPreview();
+        this.closeThemePicker();
+        this.applyTheme();
+        this.flash(`主题：${this.themeManager.name}`);
+        void this.persistAppearance();
+      },
+      onCancel: () => {
+        this.themeManager.cancelPreview();
+        this.closeThemePicker();
+        this.applyTheme();
+      },
+    });
+    this.themePickerInstance = picker;
+    this.themePickerOverlay = this.tui.showOverlay(picker, {
+      width: "46%",
+      minWidth: 32,
+      maxHeight: "70%",
+      anchor: "center",
+      margin: 1,
+    });
+    this.requestRender();
+  }
+
+  private closeThemePicker(): void {
+    const overlay = this.themePickerOverlay;
+    this.themePickerOverlay = undefined;
+    this.themePickerInstance = undefined;
+    overlay?.hide();
+    this.tui.setFocus(this.editor);
+    this.requestRender();
+  }
+
+  private applyTheme(): void {
+    this.cardContext.themeVersion = this.themeManager.version;
+    this.footer.invalidate();
+    this.editor.invalidate();
+    this.invalidateTimeline();
+    this.requestRender();
+  }
+
+  private invalidateTimeline(): void {
+    for (const child of this.timeline.children) child.invalidate();
+    this.requestRender();
+  }
+
+  private async persistAppearance(): Promise<void> {
+    if (this.configHome === undefined) return;
+    try {
+      await writeTuiConfig(
+        {
+          appearance: {
+            theme: this.themeManager.name,
+            cardStyle: this.cardStyle,
+            contextIndicator: this.contextIndicator,
+            defaultDensity: this.tuiConfig.appearance.defaultDensity,
+          },
+          themes: this.tuiConfig.themes,
+        },
+        { configHome: this.configHome },
+      );
+    } catch (error) {
+      this.flash(`保存配置失败：${messageOf(error)}`);
+    }
+  }
+
+  private pollRateLimits(): void {
+    void this.ratePoller.poll(this.clock.now());
+  }
+
+  // ── full-view overlay ─────────────────────────────────────────────────────
+
+  private openFullView(document: FullViewDocument): void {
+    if (this.fullViewOverlay !== undefined) return;
+    const height = Math.max(6, Math.floor((this.options.terminal.rows || 24) * 0.85));
+    const overlay = new FullViewOverlay({
+      document,
+      theme: this.themeManager.theme as Theme,
+      height,
+      requestRender: () => this.requestRender(),
+      notify: (message) => this.flash(message),
+      onClose: () => this.closeFullView(),
+    });
+    this.fullViewInstance = overlay;
+    this.fullViewOverlay = this.tui.showOverlay(overlay, {
+      width: "92%",
+      maxHeight: "85%",
+      anchor: "center",
+      margin: 1,
+    });
+    this.requestRender();
+  }
+
+  private closeFullView(): void {
+    const overlay = this.fullViewOverlay;
+    this.fullViewOverlay = undefined;
+    this.fullViewInstance?.dispose();
+    this.fullViewInstance = undefined;
+    overlay?.hide();
+    this.tui.setFocus(this.editor);
     this.requestRender();
   }
 
@@ -803,6 +1344,13 @@ class TuiApp implements App {
     this.stopSpinner();
     this.pickerOverlay = undefined;
     this.conflictOverlay = undefined;
+    this.themePickerOverlay = undefined;
+    this.themePickerInstance = undefined;
+    this.fullViewInstance?.dispose();
+    this.fullViewOverlay = undefined;
+    this.fullViewInstance = undefined;
+    this.historyTimeline?.dispose();
+    for (const card of this.commandCards.values()) void card.dispose();
 
     // 1. Restore the terminal *first*: the alt screen, cursor and mouse modes are the
     //    user's terminal, and a wedged backend must never keep it hostage.
@@ -827,6 +1375,28 @@ class TuiApp implements App {
       }
     })();
   }
+}
+
+const THEME_LABELS: Record<string, string> = {
+  tokyo: "TokyoNight 蓝调",
+  graphite: "Graphite 暖炭灰",
+  ocean: "Ocean 高对比深海",
+};
+
+/** Protocol payload for the data layer; user/agent keep their original compact shape. */
+function streamItemRaw(item: StreamItem): Readonly<Record<string, unknown>> | undefined {
+  if (item.kind === "user-message") {
+    return {
+      type: "userMessage",
+      id: item.id,
+      clientId: null,
+      content: [{ type: "text", text: item.text, text_elements: [] }],
+    };
+  }
+  if (item.kind === "agent-message") {
+    return { type: "agentMessage", id: item.id, text: item.text };
+  }
+  return item.raw;
 }
 
 function buildEditorTheme(palette: Palette): EditorTheme {
