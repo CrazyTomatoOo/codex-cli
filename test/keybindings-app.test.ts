@@ -59,6 +59,30 @@ async function command(harness: Harness, text: string): Promise<void> {
   await settle(harness);
 }
 
+async function quit(harness: Harness): Promise<void> {
+  await command(harness, "/quit");
+  await harness.exit;
+}
+
+/** Emits one completed command card so card-selection mode has something to select. */
+function mountCommandCard(harness: Harness, commandText: string, output: string): void {
+  const turnId = "turn-kb";
+  const item = {
+    kind: "command",
+    id: "kb-card",
+    command: commandText,
+    cwd: CWD,
+    status: "completed",
+    aggregatedOutput: output,
+    exitCode: 0,
+    durationMs: 1,
+  };
+  harness.backend.emit({ type: "turn-started", threadId: FAKE_THREAD.threadId, turnId });
+  harness.backend.emit({ type: "item-started", threadId: FAKE_THREAD.threadId, turnId, item: item as never });
+  harness.backend.emit({ type: "item-completed", threadId: FAKE_THREAD.threadId, turnId, item: item as never });
+  harness.backend.emit({ type: "turn-completed", threadId: FAKE_THREAD.threadId, turnId, status: "completed" });
+}
+
 describe("[keybindings] startup tolerance", () => {
   it("starts despite an unknown action id and surfaces one non-fatal toast", async () => {
     const harness = await makeApp({ keybindings: { "codex.nope": "f9" } });
@@ -177,5 +201,118 @@ describe("/reload-keys", () => {
     assert.match(screenText(harness.app), /警告 1 条/);
     await command(harness, "/quit");
     assert.equal((await harness.exit).reason, "slash-quit");
+  });
+});
+describe("declared actions are dispatched when bound (D7)", () => {
+  it("fires the command-only actions from their configured keys", async () => {
+    const harness = await makeApp({
+      keybindings: {
+        "codex.search": "f6",
+        "codex.search-full": "f7",
+        "codex.prompt-prev": "alt+u",
+        "codex.prompt-next": "alt+d",
+        "codex.reconnect": "alt+r",
+        "codex.reload-keys": "alt+k",
+        "codex.export-clipboard": "alt+c",
+        "codex.expand-collapsed-history": "alt+x",
+      },
+    });
+
+    harness.terminal.feed("\x1b[17~"); // F6
+    await settle(harness);
+    assert.match(screenText(harness.app), /Find in transcript/, "codex.search opens the built-in search");
+    harness.terminal.feed("\x1b");
+    await settle(harness);
+
+    harness.terminal.feed("\x1b[18~"); // F7
+    await settle(harness);
+    assert.match(screenText(harness.app), /全文搜索/, "codex.search-full opens the term input");
+    harness.terminal.feed("\x1b");
+    await settle(harness);
+
+    harness.terminal.feed("\x1bu"); // alt+u
+    await settle(harness);
+    assert.match(screenText(harness.app), /已到第一条你的消息/, "codex.prompt-prev jumps backwards");
+
+    harness.terminal.feed("\x1bd"); // alt+d
+    await settle(harness);
+    assert.match(screenText(harness.app), /已到最后一条你的消息/, "codex.prompt-next jumps forwards");
+
+    harness.terminal.feed("\x1br"); // alt+r
+    await settle(harness);
+    assert.match(screenText(harness.app), /当前连接正常/, "codex.reconnect reaches the reconnect command");
+
+    harness.terminal.feed("\x1bx"); // alt+x
+    await settle(harness);
+    assert.match(screenText(harness.app), /没有已收拢的历史/, "codex.expand-collapsed-history runs");
+
+    harness.terminal.feed("\x1bc"); // alt+c
+    await settle(harness);
+    assert.match(screenText(harness.app), /已复制会话 Markdown/, "codex.export-clipboard exports to the clipboard");
+
+    // Last: `/reload-keys` re-reads tui.toml, so the in-memory startup bindings are replaced
+    // by the (empty) config's defaults — any action after this would need the file.
+    harness.terminal.feed("\x1bk"); // alt+k
+    await settle(harness);
+    assert.match(screenText(harness.app), /已重载快捷键配置/, "codex.reload-keys reloads the config");
+
+    await quit(harness);
+  });
+
+  it("fires codex.load-older-and-search from its configured key in the result overlay", async () => {
+    const harness = await makeApp({ keybindings: { "codex.load-older-and-search": "alt+n" } });
+    await command(harness, "/search-full anything");
+
+    harness.terminal.feed("\x1bn"); // alt+n
+    await settle(harness);
+    assert.match(screenText(harness.app), /已检索至会话开头/, "the scoped action reached loadOlderAndSearch");
+
+    harness.terminal.feed("\x1b"); // close the result overlay before quitting
+    await settle(harness);
+    await quit(harness);
+  });
+
+  it("exits card mode from a rebound codex.card-exit key", async () => {
+    const harness = await makeApp({ keybindings: { "codex.card-exit": "alt+x" } });
+    mountCommandCard(harness, "ls", "ok");
+
+    harness.terminal.feed("\x0f"); // Ctrl+O
+    await settle(harness);
+    assert.match(screenText(harness.app), /选卡中/);
+
+    harness.terminal.feed("\x1bx"); // the rebound exit key
+    await settle(harness);
+    assert.doesNotMatch(screenText(harness.app), /选卡中/, "the configured key left card mode");
+
+    await quit(harness);
+  });
+});
+
+describe("rebinding built-in Editor and alt-screen keys (D8)", () => {
+  it("submits with the configured tui.input.submit key instead of Enter", async () => {
+    const harness = await makeApp({ keybindings: { "tui.input.submit": "ctrl+s" } });
+
+    harness.terminal.type("hello");
+    harness.terminal.feed("\x13"); // Ctrl+S
+    await settle(harness);
+    assert.deepEqual(harness.backend.turns.map((turn) => turn.text), ["hello"], "Ctrl+S submitted the draft");
+
+    harness.terminal.type("not sent");
+    harness.terminal.pressEnter();
+    await settle(harness);
+    assert.deepEqual(harness.backend.turns.map((turn) => turn.text), ["hello"], "Enter no longer submits");
+    // No `/quit` here: Enter (its submit key) is deliberately rebound away in this app.
+  });
+
+  it("opens the built-in search with the configured tui.altScreen.search key", async () => {
+    const harness = await makeApp({ keybindings: { "tui.altScreen.search": "f7" } });
+
+    harness.terminal.feed("\x1b[18~"); // F7
+    await settle(harness);
+    assert.match(screenText(harness.app), /Find in transcript/, "the rebind reaches the alt screen's own listener");
+
+    harness.terminal.feed("\x1b");
+    await settle(harness);
+    await quit(harness);
   });
 });

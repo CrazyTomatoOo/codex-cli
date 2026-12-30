@@ -700,6 +700,10 @@ class TuiApp implements App {
         this.moveFullSearch(-1);
         return { consume: true };
       }
+      if (action === "codex.load-older-and-search") {
+        void this.loadOlderAndSearch();
+        return { consume: true };
+      }
       if (matchesKey(data, "escape") || data === "q") {
         this.closeSearchResult();
         return { consume: true };
@@ -784,6 +788,11 @@ class TuiApp implements App {
       return { consume: true };
     }
 
+    // `codex.*` actions with a `[]` default are command-only until the user binds them
+    // (`keybindings-and-commands.md` §1). Once bound they must actually fire: the panel lists
+    // them, so a configured key that did nothing would break that promise (D7).
+    if (this.dispatchConfiguredAction(data)) return { consume: true };
+
     const result = routePriorityKey(data, this.priorityHost());
 
     // Any key other than Ctrl+C breaks the "two consecutive presses" reading of the exit.
@@ -797,6 +806,55 @@ class TuiApp implements App {
     }
     return result;
   };
+
+  /**
+   * The `codex.*` actions that have no default key. Dispatch is driven by the manager, so a
+   * `/reload-keys` or a `[keybindings]` entry changes the key without touching this table.
+   * Returns `true` when the key fired an action (the caller consumes it).
+   */
+  private dispatchConfiguredAction(data: string): boolean {
+    const keys = this.keybindingsState.manager;
+    if (keys.matches(data, "codex.search")) {
+      this.handleSearchCommand([]);
+      return true;
+    }
+    if (keys.matches(data, "codex.search-full")) {
+      this.handleSearchFullCommand([]);
+      return true;
+    }
+    if (keys.matches(data, "codex.prompt-prev")) {
+      this.jumpPrompt(-1);
+      return true;
+    }
+    if (keys.matches(data, "codex.prompt-next")) {
+      this.jumpPrompt(1);
+      return true;
+    }
+    if (keys.matches(data, "codex.export")) {
+      void this.handleExportCommand([]);
+      return true;
+    }
+    if (keys.matches(data, "codex.export-clipboard")) {
+      void this.runExport({
+        toClipboard: true,
+        args: { path: undefined, compact: false, images: false, force: false },
+      });
+      return true;
+    }
+    if (keys.matches(data, "codex.reconnect")) {
+      this.handleReconnectCommand();
+      return true;
+    }
+    if (keys.matches(data, "codex.reload-keys")) {
+      void this.reloadKeybindings();
+      return true;
+    }
+    if (keys.matches(data, "codex.expand-collapsed-history")) {
+      this.expandCollapsedHistory();
+      return true;
+    }
+    return false;
+  }
 
   private handleQueueKey(): void {
     if (this.readOnly) {
@@ -1216,6 +1274,12 @@ class TuiApp implements App {
     // Esc / Ctrl+C still travel the global priority tree (selection copy → exit).
     if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
       return routePriorityKey(data, this.priorityHost());
+    }
+    // `codex.card-exit` is configurable; the hardcoded Esc/Ctrl+C above stay as the spec's
+    // priority-tree route, and a rebound key exits here (D7).
+    if (keys.matches(data, "codex.card-exit")) {
+      this.exitCardMode();
+      return { consume: true };
     }
     if (keys.matches(data, "codex.card-mode-enter")) {
       this.exitCardMode();
@@ -2793,7 +2857,10 @@ class TuiApp implements App {
    * viewport on the same content (`scrollTopBefore + addedLines`, `disableFollow: true`).
    */
   private expandCollapsedHistory(): void {
-    if (this.evictedTurnCount() === 0) return;
+    if (this.evictedTurnCount() === 0) {
+      this.flash("没有已收拢的历史");
+      return;
+    }
     const width = this.documentWidth();
     const before = this.documentLineCount(width);
     let expanded = 0;
