@@ -393,6 +393,33 @@ describe("turn completion and the queue", () => {
     await quit(harness);
   });
 
+  it("pauses the queue after a failed turn and never auto-fires it", async () => {
+    const harness = await makeApp();
+    const { app, backend } = harness;
+
+    backend.emit({ type: "turn-started", threadId: THREAD.threadId, turnId: "turn-7" });
+    await queue(harness, "after failure");
+
+    backend.emit({
+      type: "turn-completed",
+      threadId: THREAD.threadId,
+      turnId: "turn-7",
+      status: "failed",
+      errorMessage: "unexpected status 500",
+    });
+    await flush();
+    app.renderNow();
+
+    assert.equal(backend.turns.length, 0, "a failed turn never auto-fires the queue");
+    assert.match(screenText(app), /队列已暂停（上次 Turn 失败）/);
+    assert.match(screenText(app), /after failure/);
+    assert.match(screenText(app), /Turn 失败/);
+    assert.match(screenText(app), /\[发送\]/);
+    assert.match(screenText(app), /\[清空\]/);
+
+    await quit(harness);
+  });
+
   it("keeps a queued item and pauses the queue when its turn/start fails", async () => {
     const harness = await makeApp();
     const { app, backend } = harness;
