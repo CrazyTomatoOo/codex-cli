@@ -18,6 +18,7 @@ import { BUILTIN_PALETTES, createMarkdownThemeFrom, createTheme, type Theme } fr
 import { createHighlightCode } from "../render/highlight.js";
 import { dim } from "../render/styles.js";
 import { createCardContext, type CardContext } from "./cards/base-card.js";
+import { AssistantMarkdownCard } from "./cards/assistant-markdown.js";
 import { CommandCard, type CommandStatus } from "./cards/command.js";
 import { ErrorCard } from "./cards/error.js";
 import { McpCard } from "./cards/mcp.js";
@@ -334,16 +335,25 @@ function createHistoryItemViews(turn: SessionTurn, item: SessionItem, context: C
     case "userMessage":
       return [new UserMessageCard(item.text, { palette: context.theme })];
     case "agentMessage":
-      return item.text === ""
-        ? []
-        : [
-            new Markdown(
-              item.text,
-              2,
-              0,
-              createMarkdownThemeFrom(context.theme, { highlightCode: createHighlightCode(context.theme) }),
-            ),
-          ];
+      if (item.text === "") return [];
+      {
+        // A restored reply renders through the same markdown body the live one uses, so
+        // Mermaid fences come back as cards instead of raw code blocks.
+        const makeMarkdown = (): Markdown =>
+          new Markdown(
+            "",
+            2,
+            0,
+            createMarkdownThemeFrom(context.theme, { highlightCode: createHighlightCode(context.theme) }),
+          );
+        const card = new AssistantMarkdownCard({
+          markdown: makeMarkdown(),
+          requestRender: () => {},
+          mermaid: { context, createMarkdown: makeMarkdown, idPrefix: item.id },
+        });
+        card.setText(item.text);
+        return [card];
+      }
     case "reasoning": {
       const card = new ReasoningCard({ id: item.id, context });
       card.setSummary(item.summary);
