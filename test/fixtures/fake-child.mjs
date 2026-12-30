@@ -4,6 +4,7 @@
  *
  * Env:
  *   FAKE_CHILD_PID_FILE           append own pid
+ *   FAKE_CHILD_ARGS_FILE          append the argv it was spawned with
  *   FAKE_CHILD_GRANDCHILD_PID_FILE spawn a long-lived grandchild and append its pid
  *   FAKE_CHILD_STDERR_LINES       write this many stderr lines
  *   FAKE_CHILD_ECHO_STDIN         echo each stdin line to stdout as "echo:<line>"
@@ -19,6 +20,9 @@ const keepAlive = () => setInterval(() => {}, 1_000);
 
 const pidFile = process.env.FAKE_CHILD_PID_FILE;
 if (pidFile) appendFileSync(pidFile, `${process.pid}\n`);
+
+const argsFile = process.env.FAKE_CHILD_ARGS_FILE;
+if (argsFile) appendFileSync(argsFile, `${JSON.stringify(process.argv.slice(2))}\n`);
 
 const grandchildPidFile = process.env.FAKE_CHILD_GRANDCHILD_PID_FILE;
 if (grandchildPidFile) {

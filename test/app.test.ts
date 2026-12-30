@@ -79,6 +79,10 @@ describe("app startup", () => {
     assert.match(text, /on-request\/read-only/);
     assert.match(text, /codex-tui-work/);
     assert.match(text, /Thread 01a2c761/);
+    assert.ok(
+      harness.app.screenLines().some((row) => stripTerminalSequences(row).trimEnd().endsWith("┃")),
+      "the timeline reserves its scrollbar column even when there is nothing to scroll",
+    );
 
     await quit(harness);
   });

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, readdir, rm, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -131,6 +131,22 @@ describe("AppServerSupervisor lifecycle", () => {
     const remaining = (await readdir(logsDir)).filter((name) => name.startsWith("app-server-") && name.endsWith(".log"));
     assert.equal(remaining.length, 20);
     assert.ok(remaining.includes(supervisor.logPath.slice(logsDir.length + 1)), "today's log survived pruning");
+  });
+
+  it("spawns exactly `app-server`, never the deprecated -c overrides", async () => {
+    const logsDir = await tempDir();
+    const dir = await tempDir();
+    const argsFile = join(dir, "args.jsonl");
+    const supervisor = await spawnSupervisor({ logsDir, env: { FAKE_CHILD_ARGS_FILE: argsFile } });
+
+    for (let attempt = 0; attempt < 100 && !existsSync(argsFile); attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    await supervisor.stop();
+
+    const argv = JSON.parse(readFileSync(argsFile, "utf8").trim()) as string[];
+    assert.deepEqual(argv, ["app-server"]);
+    assert.equal(argv.includes("-c"), false, "config overrides on the CLI are deprecated");
   });
 
   it("shuts a cooperative child down by closing stdin", async () => {
