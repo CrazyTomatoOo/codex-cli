@@ -23,6 +23,7 @@ import { readTuiConfig, resolveConfigHome } from "./config/toml-config.js";
 import { readGitBranch } from "./git-info.js";
 import { createApp } from "./ui/app.js";
 import { readPackageVersion } from "./version.js";
+import { messageOf } from "./errors.js";
 
 const DEFAULT_CODEX_BIN = "codex";
 /** `clientInfo.name` becomes the HTTP originator; ASCII and stable across clients. */
@@ -246,6 +247,3 @@ if (isEntryPoint()) {
   await main();
 }
 
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}

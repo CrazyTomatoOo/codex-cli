@@ -194,7 +194,7 @@ describe("full archive markdown", () => {
     assert.match(markdown, /github\/get_issue/);
     assert.match(markdown, /"number": 24/);
     assert.match(markdown, /ticket body/);
-    assert.match(markdown, /\[内联图片\]/);
+    assert.match(markdown, /\[图片 image\/png\]/, "inline images use the same marker as the card");
     assert.match(markdown, /\[Details\]\(https:\/\/example\.com\/details\)/);
     assert.match(markdown, /- \[x\] 读 README/);
     assert.match(markdown, /- \[ \] 跑测试/);

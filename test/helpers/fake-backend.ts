@@ -45,6 +45,8 @@ export class FakeBackend implements BackendClient {
   interruptError: Error | undefined;
   resumeError: Error | undefined;
   forkError: Error | undefined;
+  /** `thread.status.type` the fake's resume reply reports (reconnect reconciliation, C1). */
+  threadStatus: string | null = null;
 
   /** Recorded `thread/resume` / `thread/fork` calls (App integration assertions). */
   readonly resumeCalls: { threadId: string; options: ThreadSwitchOptions | undefined }[] = [];
@@ -147,6 +149,7 @@ export class FakeBackend implements BackendClient {
       ...this.threadInfo,
       threadId,
       modelProvider: this.threadInfo.modelProvider ?? "openai",
+      threadStatus: this.threadStatus,
     };
   }
 

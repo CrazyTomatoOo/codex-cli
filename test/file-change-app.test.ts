@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 
 import { createApp, type App, type AppExit } from "../src/ui/app.js";
 import { FAKE_THREAD, FakeBackend } from "./helpers/fake-backend.js";
@@ -40,6 +40,26 @@ async function makeApp(): Promise<Harness> {
 
 const screenText = (app: App): string =>
   app.screenLines().map((line) => stripTerminalSequences(line)).join("\n");
+
+const screenRows = (app: App): string[] => app.screenLines().map((line) => stripTerminalSequences(line));
+
+/** Row plus display column (0-based) of the first occurrence of `needle`. */
+function locate(app: App, needle: string): { row: number; column: number } {
+  const rows = screenRows(app);
+  for (let row = 0; row < rows.length; row++) {
+    const index = (rows[row] ?? "").indexOf(needle);
+    if (index >= 0) return { row, column: visibleWidth((rows[row] ?? "").slice(0, index)) };
+  }
+  throw new Error(`text not found: ${needle}`);
+}
+
+function clickAt(harness: Harness, target: { row: number; column: number }): void {
+  const x = target.column + 1;
+  const y = target.row + 1;
+  harness.terminal.feed(`\x1b[<0;${x};${y}M`);
+  harness.terminal.feed(`\x1b[<0;${x};${y}m`);
+  harness.app.renderNow();
+}
 
 const protocolChange = (path: string, diff: string, type: "update" | "add" = "update"): Record<string, unknown> => ({
   path,
@@ -165,6 +185,44 @@ describe("file change card in the live timeline", () => {
 
     backend.emit({ type: "turn-completed", threadId, turnId: "turn-1", status: "completed" });
     app.renderNow();
+    await quit(harness);
+  });
+});
+
+describe("pin-all commands reach diff sections (C3)", () => {
+  it("/collapse-all hides and /expand-all reopens every file section", async () => {
+    const harness = await makeApp();
+    const { app, backend } = harness;
+    backend.emit({ type: "turn-started", threadId: THREAD.threadId, turnId: "turn-1" });
+    backend.emit({
+      type: "item-completed",
+      threadId: THREAD.threadId,
+      turnId: "turn-1",
+      item: fileChangeItem("f1", [protocolChange("src/a.ts", "@@ -1,2 +1,2 @@\n-const NEEDLE = 1;\n+const NEEDLE = 2;\n")], "completed") as never,
+    });
+    backend.emit({ type: "turn-completed", threadId: THREAD.threadId, turnId: "turn-1", status: "completed" });
+    await flush();
+    app.renderNow();
+    assert.match(screenText(app), /NEEDLE/, "the section starts expanded");
+
+    // The reader pins this section closed by clicking its header.
+    clickAt(harness, locate(app, "src/a.ts"));
+    assert.doesNotMatch(screenText(app), /NEEDLE/, "the pinned-closed section hides its diff");
+
+    harness.terminal.type("/collapse-all");
+    harness.terminal.pressEnter();
+    await flush();
+    await flush();
+    app.renderNow();
+    assert.doesNotMatch(screenText(app), /NEEDLE/, "the card is collapsed");
+
+    harness.terminal.type("/expand-all");
+    harness.terminal.pressEnter();
+    await flush();
+    await flush();
+    app.renderNow();
+    assert.match(screenText(app), /NEEDLE/, "/expand-all reopens a section that was pinned closed");
+
     await quit(harness);
   });
 });

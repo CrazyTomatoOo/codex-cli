@@ -96,7 +96,7 @@ export class ImageCard implements Component {
   private readonly openViewerCallback: ((source: ImageViewerSource) => void) | undefined;
   private readonly openOriginalCallback: ((path: string) => void) | undefined;
   private readonly forceFallback: boolean;
-  private readonly path: string | null;
+  private path: string | null;
 
   private base64Data: string | null = null;
   private mimeType: string;
@@ -122,29 +122,51 @@ export class ImageCard implements Component {
     this.openOriginalCallback = options.openOriginal;
     this.forceFallback = options.forceFallback ?? false;
 
-    const source = options.source;
     this.widthPx = options.widthPx ?? 0;
     this.heightPx = options.heightPx ?? 0;
     this.byteSize = options.byteSize ?? null;
+    this.mimeType = "image/png";
+    this.filename = "";
+    this.path = null;
+    this.applySource(options.source);
+  }
 
+  /**
+   * Replaces the payload in place. Used when a re-sent tool result carries a new image at the
+   * same index: the card keeps its document position instead of leaving the stale bytes (D5).
+   */
+  setSource(source: ImageSource): void {
+    this.applySource(source);
+    this.contentVersion += 1;
+    this.cache = undefined;
+    this.kittyCache = undefined;
+    this.thumbnailCache = undefined;
+    this.pngBase64 = undefined;
+    this.layout = undefined;
+    this.requestRender();
+  }
+
+  private applySource(source: ImageSource): void {
     if (source.kind === "inline") {
       this.base64Data = source.data;
       this.mimeType = source.mimeType;
       this.path = null;
+      this.loadState = "ready";
       const dimensions = getImageDimensions(source.data, source.mimeType);
       if (dimensions !== null) {
         this.widthPx = dimensions.widthPx;
         this.heightPx = dimensions.heightPx;
       }
-      this.byteSize ??= Buffer.byteLength(source.data, "base64");
+      this.byteSize = Buffer.byteLength(source.data, "base64");
       this.filename = source.filename ?? `image.${extensionFor(source.mimeType)}`;
-    } else {
-      this.mimeType = source.mimeType ?? "image/png";
-      this.path = source.path;
-      this.filename = source.name ?? basenameOf(source.path);
-      this.loadState = "loading";
-      void this.loadFile(source.path);
+      return;
     }
+    this.base64Data = null;
+    this.mimeType = source.mimeType ?? "image/png";
+    this.path = source.path;
+    this.filename = source.name ?? basenameOf(source.path);
+    this.loadState = "loading";
+    void this.loadFile(source.path);
   }
 
   // ── component contract ────────────────────────────────────────────────────

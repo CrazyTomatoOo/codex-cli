@@ -43,7 +43,7 @@ interface Harness {
   closes: number;
 }
 
-function makePicker(port = new PickerPort()): Harness {
+function makePicker(port = new PickerPort(), getRows?: () => number): Harness {
   const selected: PickerThread[] = [];
   const harness = { port, selected, closes: 0 } as unknown as Harness;
   const picker = new SessionPicker({
@@ -56,6 +56,7 @@ function makePicker(port = new PickerPort()): Harness {
       harness.closes += 1;
     },
     requestRender: () => {},
+    ...(getRows === undefined ? {} : { getRows }),
   });
   return Object.assign(harness, { picker });
 }
@@ -64,6 +65,21 @@ const text = (lines: readonly string[]): string =>
   lines.map((line) => stripTerminalSequences(line)).join("\n");
 
 describe("SessionPicker thread list", () => {
+  it("lists threads when the terminal reports no row count (D6)", async () => {
+    const harness = makePicker(new PickerPort(), () => undefined as unknown as number);
+    harness.port.push({ data: [threadRow()], nextCursor: null });
+
+    await harness.picker.load();
+
+    const screen = text(harness.picker.render(76));
+    assert.match(screen, /explain the scroll anchoring rules/, "the body capacity is a real number");
+    assert.doesNotMatch(screen, /NaN/);
+
+    // Paging must stay sane too: PageDown clamps to the last entry instead of blanking the list.
+    harness.picker.handleInput("\x1b[6~");
+    assert.match(text(harness.picker.render(76)), /explain the scroll anchoring rules/);
+  });
+
   it("requests the exact current-directory page and renders preview, relative time and shortened cwd", async () => {
     const harness = makePicker();
     harness.port.push({ data: [threadRow()], nextCursor: null, backwardsCursor: null, readStates: null });

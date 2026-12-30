@@ -13,7 +13,7 @@ function makeBar(queue: InputQueue) {
     requestRender: () => {},
     onCancelFirst: () => {
       calls.push("cancel");
-      queue.removeFirst();
+      queue.shift();
     },
     onClear: () => {
       calls.push("clear");

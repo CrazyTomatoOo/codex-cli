@@ -54,10 +54,6 @@ export class InputQueue {
     this.items.unshift(item);
   }
 
-  removeFirst(): QueuedInput | undefined {
-    return this.items.shift();
-  }
-
   clear(): void {
     this.items.length = 0;
     this.currentState = "running";

@@ -63,6 +63,12 @@ function agentDelta(harness: Harness, turnId: string, itemId: string, delta: str
   harness.backend.emit({ type: "agent-message-delta", threadId: THREAD.threadId, turnId, itemId, delta });
 }
 
+/** 1-based mouse x of the first glyph of `label` on a frame row. */
+function labelColumn(harness: Harness, row: number, label: string): number {
+  const line = screenRows(harness.app)[row] ?? "";
+  return visibleWidth(line.slice(0, line.indexOf(label))) + 1;
+}
+
 function clickAt(harness: Harness, column: number, row: number): void {
   harness.terminal.feed(`\x1b[<0;${String(column)};${String(row + 1)}M`);
   harness.terminal.feed(`\x1b[<0;${String(column)};${String(row + 1)}m`);
@@ -98,7 +104,7 @@ describe("mermaid in the live timeline", () => {
 
     const row = screenRows(harness.app).findIndex((line) => line.includes("◇ Mermaid"));
     assert.ok(row >= 0, "the mermaid card header is on screen");
-    clickAt(harness, 100 - 3, row);
+    clickAt(harness, labelColumn(harness, row, "放大"), row);
     harness.app.renderNow();
 
     const zoomed = screenText(harness.app);
@@ -136,7 +142,7 @@ describe("mermaid in the live timeline", () => {
     assert.equal(/[┌└]/.test(text), false, "the inline view does not draw a truncated half");
 
     const row = screenRows(harness.app).findIndex((line) => line.includes("◇ Mermaid"));
-    clickAt(harness, 100 - 3, row);
+    clickAt(harness, labelColumn(harness, row, "放大"), row);
     harness.app.renderNow();
     assert.match(screenText(harness.app), /放大 · Mermaid · 流程图/);
 

@@ -417,3 +417,65 @@ describe("app layout width safety", () => {
     await quit(harness);
   });
 });
+
+describe("card header [复制] action (A2)", () => {
+  it("copies the card's raw plain text with a toast and does not open the reader or pin", async () => {
+    const osc52: string[] = [];
+    const harness = await makeApp({
+      clipboardWriter: { nativeClipboard: undefined, osc52: (sequence: string) => osc52.push(sequence) },
+    });
+    const turnId = "turn-copy";
+    harness.backend.emit({ type: "turn-started", threadId: THREAD.threadId, turnId });
+    harness.backend.emit({
+      type: "item-started",
+      threadId: THREAD.threadId,
+      turnId,
+      item: {
+        kind: "command",
+        id: "copy-cmd",
+        command: "printf hi",
+        cwd: CWD,
+        status: "completed",
+        aggregatedOutput: "hi\n",
+        exitCode: 0,
+        durationMs: 4,
+      } as never,
+    });
+    harness.backend.emit({
+      type: "item-completed",
+      threadId: THREAD.threadId,
+      turnId,
+      item: {
+        kind: "command",
+        id: "copy-cmd",
+        command: "printf hi",
+        cwd: CWD,
+        status: "completed",
+        aggregatedOutput: "hi\n",
+        exitCode: 0,
+        durationMs: 4,
+      } as never,
+    });
+    harness.app.renderNow();
+
+    const rows = screenRows(harness.app);
+    const row = rows.findIndex((line) => line.includes("$ printf hi"));
+    assert.ok(row >= 0, "the command card header is on screen");
+    const index = rows[row]!.indexOf("复制");
+    assert.ok(index >= 0, "the header shows [复制] next to [全文]");
+    const column = visibleWidth(rows[row]!.slice(0, index));
+
+    harness.terminal.feed(`\x1b[<0;${String(column + 1)};${String(row + 1)}M`);
+    harness.terminal.feed(`\x1b[<0;${String(column + 1)};${String(row + 1)}m`);
+    await flush();
+    harness.app.renderNow();
+
+    assert.match(screenText(harness.app), /已复制卡片内容/, "the copy toast is shown");
+    assert.equal(osc52.length > 0, true, "the text reached the clipboard bridge");
+    assert.doesNotMatch(screenText(harness.app), /全文 · \$ printf hi/, "copying is not the full-view action");
+    // The flash line covers the card header while it lives, so "the pin was not written" is
+    // asserted on the card object itself in test/base-card.test.ts.
+
+    await quit(harness);
+  });
+});

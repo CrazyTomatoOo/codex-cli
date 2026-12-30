@@ -1,5 +1,6 @@
 import { asArray, asRecord } from "../../protocol/parse.js";
 import { SessionStore, type SessionTurn } from "../../backend/session-store.js";
+import { messageOf } from "../../errors.js";
 
 /**
  * Pre-export history loading (`search-and-export.md` §3.2).
@@ -126,8 +127,4 @@ interface PageShape {
 
 export function exportProgressMessage(fetchedTurns: number): string {
   return `正在加载完整历史用于导出（已拉取 ${String(fetchedTurns)} 轮）…`;
-}
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

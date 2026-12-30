@@ -284,6 +284,55 @@ describe("/search-full", () => {
     assert.match(screenText(harness.app), /第 1\/1 处/);
   });
 
+  it("opens the matching diff file section, not just the card (A5)", async () => {
+    const harness = await makeApp();
+    startTurn(harness, "turn-1");
+    userMessage(harness, "turn-1", "u1", "change two files");
+    harness.backend.emit({
+      type: "item-completed",
+      threadId: THREAD,
+      turnId: "turn-1",
+      item: {
+        kind: "file-change",
+        id: "f1",
+        status: "completed",
+        changes: [
+          { path: "src/a.ts", kind: "update", movePath: null, diff: "@@ -1,2 +1,2 @@\n-const NEEDLE = 1;\n+const NEEDLE = 2;\n" },
+          { path: "src/b.ts", kind: "update", movePath: null, diff: "@@ -1,2 +1,2 @@\n-const other = 1;\n+const other = 2;\n" },
+        ],
+        raw: {
+          type: "fileChange",
+          id: "f1",
+          status: "completed",
+          changes: [
+            { path: "src/a.ts", kind: { type: "update", move_path: null }, diff: "@@ -1,2 +1,2 @@\n-const NEEDLE = 1;\n+const NEEDLE = 2;\n" },
+            { path: "src/b.ts", kind: { type: "update", move_path: null }, diff: "@@ -1,2 +1,2 @@\n-const other = 1;\n+const other = 2;\n" },
+          ],
+        },
+      },
+    });
+    await flush();
+    harness.app.renderNow();
+    assert.match(screenText(harness.app), /NEEDLE/, "the section is expanded by default");
+
+    // The reader pins the section closed with a click on its header.
+    const header = locate(harness, "src/a.ts");
+    assert.ok(header);
+    clickAt(harness, header.column, header.row);
+    assert.doesNotMatch(screenText(harness.app), /NEEDLE/, "the pinned-closed section hides its diff");
+    assert.match(screenText(harness.app), /other = 1/, "the other section is untouched");
+
+    await submit(harness, "/search-full NEEDLE");
+    harness.app.renderNow();
+
+    const text = screenText(harness.app);
+    assert.match(text, /第 1\/1 处/);
+    assert.match(text, /NEEDLE/, "a matching section is pinned open before the scroll");
+    assert.match(text, /src\/a\.ts[^\n]*▾/, "the section header shows the expanded marker");
+    assert.match(text, /other = 1/, "the unrelated section keeps its own state");
+
+  });
+
   it("opens a keyword input overlay when used without a term", async () => {
     const harness = await makeApp();
     startTurn(harness, "turn-1");

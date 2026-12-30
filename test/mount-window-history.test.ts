@@ -5,7 +5,6 @@ import { stripTerminalSequences } from "@earendil-works/pi-tui";
 
 import type { OlderPageOutcome } from "../src/backend/history-pager.js";
 import { SessionStore } from "../src/backend/session-store.js";
-import { defaultPalette } from "../src/render/styles.js";
 import { createCardContext } from "../src/ui/cards/base-card.js";
 import { HistoryTimeline, type ScrollPort } from "../src/ui/history-timeline.js";
 import { PinStore } from "../src/ui/pins.js";
@@ -60,7 +59,6 @@ function makeTimeline(
   return new HistoryTimeline({
     store,
     pager: new StubPager(),
-    palette: defaultPalette,
     scroll: () => scroll,
     requestRender: () => {},
     toast: () => {},
@@ -139,8 +137,7 @@ describe("HistoryTimeline eviction and re-expansion", () => {
     const timeline = new HistoryTimeline({
       store,
       pager,
-      palette: defaultPalette,
-      scroll: () => new FakeScroll(),
+        scroll: () => new FakeScroll(),
       requestRender: () => {},
       toast: () => {},
     });
@@ -285,8 +282,7 @@ describe("HistoryTimeline pin restore on rebuild", () => {
       store,
       pager: new StubPager(),
       cardContext: createCardContext({ pins }),
-      palette: defaultPalette,
-      scroll: () => new FakeScroll(),
+        scroll: () => new FakeScroll(),
       requestRender: () => {},
     });
 

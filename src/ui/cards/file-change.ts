@@ -516,6 +516,35 @@ export class FileChangeCard extends BaseCard {
     this.contentChanged();
   }
 
+  /**
+   * `/expand-all` · `/collapse-all` · `/reset-pins`: move every per-file section with the
+   * card, so a card can never be pinned open while its sections stay pinned closed (C3).
+   */
+  setAllSectionPins(pin: PinState): void {
+    let changed = false;
+    for (const model of this.ensureModels()) {
+      if (this.context.pins.get(model.pinKey) !== pin) changed = true;
+      this.context.pins.set(model.pinKey, pin);
+    }
+    if (changed) this.contentChanged();
+  }
+
+  /**
+   * Sections whose path or patch contains `needle` (case-insensitive). `/search-full` uses it
+   * to reopen the matching file section before scrolling (A5, `search-and-export.md` §1.2).
+   */
+  sectionsMatching(needle: string): readonly string[] {
+    const term = needle.trim().toLowerCase();
+    if (term === "") return [];
+    return this.ensureModels()
+      .filter((model) =>
+        `${model.section.displayPath}\n${model.section.oldPath ?? ""}\n${model.section.newPath ?? ""}\n${model.section.patchText}`
+          .toLowerCase()
+          .includes(term),
+      )
+      .map((model) => model.section.displayPath);
+  }
+
   // ── BaseCard surface ──────────────────────────────────────────────────────
 
   protected override headerLeft(): string {
@@ -568,7 +597,8 @@ export class FileChangeCard extends BaseCard {
       if (pinKey !== undefined) {
         const model = this.ensureModels().find((entry) => entry.pinKey === pinKey);
         if (model !== undefined) {
-          this.context.selectedId = this.id;
+          if (this.context.selectCard === undefined) this.context.selectedId = this.id;
+          else this.context.selectCard(this.id);
           this.toggleSectionKey(model);
           return { handled: true };
         }

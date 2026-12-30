@@ -18,6 +18,7 @@ import { asArray, asRecord, asString } from "../protocol/parse.js";
 import { RpcError } from "../protocol/rpc-client.js";
 import type { ThreadStartInfo } from "./backend.js";
 import { SessionStore, type SessionHistoryMode, type SessionTurn } from "./session-store.js";
+import { messageOf } from "../errors.js";
 
 export interface HistoryPort {
   /** `thread/resume` with `excludeTurns: true`; updates the backend's active thread. */
@@ -230,9 +231,6 @@ function stale(): RestoreOutcome {
   return { kind: "error", message: "恢复会话已取消" };
 }
 
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 /** One row of the `/resume` selector, parsed leniently from `thread/list`. */
 export interface ThreadSummary {

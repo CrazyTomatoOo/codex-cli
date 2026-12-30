@@ -8,6 +8,7 @@ import { parseThreadListRow, type ThreadSummary } from "../../backend/history-pa
 import { asArray, asRecord } from "../../protocol/parse.js";
 import { type Palette, defaultPalette, dim } from "../../render/styles.js";
 import { shortenPath } from "../footer.js";
+import { messageOf } from "../../errors.js";
 
 /**
  * Centered `/resume` modal (the `/resume` ticket's selector, spec §3.2).
@@ -340,7 +341,11 @@ export class SessionPicker implements Component {
   }
 
   private bodyThreadCapacity(): number {
-    return Math.max(1, Math.floor(Math.max(4, this.getRows() - 6) / 2));
+    // A terminal that cannot report its height yields `undefined`/NaN: `Math.max` propagates
+    // NaN and `slice(0, NaN)` renders an empty list, so clamp to the 30-row default first.
+    const rows = this.getRows();
+    const safeRows = Number.isFinite(rows) ? rows : 30;
+    return Math.max(1, Math.floor(Math.max(4, safeRows - 6) / 2));
   }
 
   private windowOffset(capacity: number): number {
@@ -389,6 +394,3 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}

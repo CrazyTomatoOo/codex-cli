@@ -1,4 +1,5 @@
 import type { SessionItem, SessionPlanStep, SessionTurn } from "../../backend/session-store.js";
+import { mcpImageMarker, summarizeMcpResult } from "../mcp-content.js";
 
 /**
  * Session → Markdown, built **only** from the session data model (`search-and-export.md` §3.3).
@@ -208,10 +209,10 @@ function mcpSection(item: McpItem): string[] {
   if (args !== "") {
     lines.push("**参数**", "", fenced("json", args), "");
   }
-  const result = mcpResult(item.result);
-  if (result.text !== "" || result.images > 0) {
+  const result = summarizeMcpResult(item.result);
+  if (result.text !== "" || result.images.length > 0) {
     lines.push("**返回**", "");
-    const body = [result.text, ...Array.from({ length: result.images }, () => "[内联图片]")].filter((part) => part !== "");
+    const body = [result.text, ...result.images.map((mime) => mcpImageMarker(mime))].filter((part) => part !== "");
     lines.push(fenced("text", body.join("\n")), "");
   }
   if (item.error !== null) lines.push(`> 错误：${item.error.message}`, "");
@@ -280,21 +281,6 @@ function mcpStatusLine(item: McpItem): string {
 
 function formatDuration(ms: number): string {
   return ms >= 1_000 ? `${(ms / 1_000).toFixed(1)}s` : `${String(ms)}ms`;
-}
-
-function mcpResult(value: unknown): { text: string; images: number } {
-  if (typeof value !== "object" || value === null) return { text: "", images: 0 };
-  const content = (value as { content?: unknown }).content;
-  if (!Array.isArray(content)) return { text: prettyJson(value), images: 0 };
-  const texts: string[] = [];
-  let images = 0;
-  for (const entry of content) {
-    if (typeof entry !== "object" || entry === null) continue;
-    const record = entry as Record<string, unknown>;
-    if (typeof record.text === "string") texts.push(record.text);
-    else if (record.type === "image") images += 1;
-  }
-  return { text: texts.join("\n"), images };
 }
 
 function prettyJson(value: unknown): string {

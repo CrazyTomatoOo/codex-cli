@@ -1,6 +1,7 @@
 import { truncateToWidth, type Component, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 
 import { dim } from "../../render/styles.js";
+import { interruptLabel, type InterruptReason } from "../interrupt-reason.js";
 import type { MermaidCard } from "./mermaid.js";
 import { MermaidMarkdownBody, type MermaidMarkdownOptions } from "./mermaid-markdown.js";
 
@@ -35,6 +36,7 @@ export class AssistantMarkdownCard implements Component {
   private readonly body: MermaidMarkdownBody | undefined;
   private current = "";
   private interrupted = false;
+  private interruptReason: InterruptReason = "user";
   /** Cached interrupted composition, keyed by the inner body's array reference and width. */
   private interruptedCache:
     | { readonly width: number; readonly base: readonly string[]; readonly lines: readonly string[] }
@@ -86,9 +88,11 @@ export class AssistantMarkdownCard implements Component {
   }
 
   /** Freezes an unfinished card as interrupted (`turn/completed` status `interrupted`). */
-  markInterrupted(): void {
-    if (this.interrupted) return;
+  markInterrupted(reason: InterruptReason = "user"): void {
+    if (this.interrupted && this.interruptReason === reason) return;
     this.interrupted = true;
+    this.interruptReason = reason;
+    this.interruptedCache = undefined;
     this.requestRender();
   }
 
@@ -102,7 +106,10 @@ export class AssistantMarkdownCard implements Component {
     if (!this.interrupted) return lines;
     const cache = this.interruptedCache;
     if (cache !== undefined && cache.width === width && cache.base === lines) return cache.lines;
-    const composed = [...lines, truncateToWidth(dim("（已中断）"), width, "", true)];
+    // A user interrupt keeps the parenthesised marker; a disconnect uses the spec's exact
+    // `已中断（连接断开）` wording (`reconnect-and-retry.md` §3.2).
+    const marker = this.interruptReason === "disconnect" ? interruptLabel("disconnect") : `（${interruptLabel("user")}）`;
+    const composed = [...lines, truncateToWidth(dim(marker), width, "", true)];
     this.interruptedCache = { width, base: lines, lines: composed };
     return composed;
   }

@@ -136,6 +136,24 @@ function makeQueue(options: { currentThread?: string; fileChanges?: Map<string, 
   };
 }
 
+describe("ApprovalQueue waiting-while-deferred count (J7)", () => {
+  it("is 0 until a dialog is deferred, then counts every waiting request", () => {
+    const harness = makeQueue();
+    harness.queue.enqueue(approval(1));
+    harness.queue.enqueue(approval(2));
+    assert.equal(harness.queue.pendingWhileDeferred, 0, "nothing is deferred yet");
+
+    harness.queue.toggleDefer(); // suspend the shown dialog
+    assert.equal(harness.queue.pendingWhileDeferred, 2, "both requests still await a response");
+
+    harness.queue.enqueue(approval(3));
+    assert.equal(harness.queue.pendingWhileDeferred, 3, "an arrival while deferred is still waiting");
+
+    harness.queue.toggleDefer(); // restore the first
+    assert.equal(harness.queue.pendingWhileDeferred, 0, "resuming hides the banner row");
+  });
+});
+
 describe("ApprovalQueue serial FIFO", () => {
   it("shows exactly one dialog for three concurrent approvals, in arrival order", () => {
     const harness = makeQueue();

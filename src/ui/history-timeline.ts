@@ -11,7 +11,7 @@ import { SessionStore, itemDisplayStatus, type SessionItem, type SessionTurn } f
 import { BUILTIN_PALETTES, createMarkdownThemeFrom, createTheme } from "../render/palette.js";
 import { createHighlightCode } from "../render/highlight.js";
 import { dim } from "../render/styles.js";
-import { createCardContext, type CardContext } from "./cards/base-card.js";
+import { BaseCard, createCardContext, type CardContext } from "./cards/base-card.js";
 import { AssistantMarkdownCard } from "./cards/assistant-markdown.js";
 import { CommandCard, type CommandStatus } from "./cards/command.js";
 import { FileChangeCard, type FileChangeStatus } from "./cards/file-change.js";
@@ -51,12 +51,15 @@ export interface HistoryTimelineOptions {
   pager: OlderPageSource;
   /** Shared card view state (density/style/theme/pins/full-view); app passes its own. */
   cardContext?: CardContext;
-  /** Deprecated: pre-#18 palette option retained for callers; cards use `cardContext.theme`. */
-  palette?: unknown;
   /** The live primary scroll view, read lazily so the app can create it after the TUI. */
   scroll: () => ScrollPort;
   requestRender: () => void;
   toast?: (message: string) => void;
+  /**
+   * A `legacy-unsupported` paging failure (`lifecycle-and-resume.md` §4.3): the app appends a
+   * notice carrying the one-click `thread/fork` entry the spec asks for.
+   */
+  onLegacyPagingFailure?: (message: string) => void;
   /** Width used if `loadOlder` runs before the first render. */
   fallbackWidth?: number;
   /** App-level image overlay, injected so restored images open the same viewer as live ones. */
@@ -91,6 +94,7 @@ export class HistoryTimeline implements Component {
   private readonly scroll: () => ScrollPort;
   private readonly requestRender: () => void;
   private readonly toast: (message: string) => void;
+  private readonly onLegacyPagingFailure: (message: string) => void;
   private readonly fallbackWidth: number;
   private readonly imageActions: HistoryImageActions;
   private readonly followingEnd: () => boolean;
@@ -108,20 +112,10 @@ export class HistoryTimeline implements Component {
   private readonly mountWaiters: (() => void)[] = [];
   private loading = false;
   private failed = false;
-  private contentRevision = 0;
   private lastWidth: number | undefined;
   private loadPromise: Promise<void> | undefined;
-  private cache:
-    | {
-        width: number;
-        revision: number;
-        loading: boolean;
-        failed: boolean;
-        cursor: string | null;
-        notices: number;
-        lines: readonly string[];
-      }
-    | undefined;
+  /** Composed-row ranges of the last render, so a mouse event can be forwarded by offset. */
+  private hitRows: { readonly view: HistoryTurnView; readonly start: number; readonly end: number }[] = [];
 
   constructor(options: HistoryTimelineOptions) {
     this.store = options.store;
@@ -135,6 +129,7 @@ export class HistoryTimeline implements Component {
     this.scroll = options.scroll;
     this.requestRender = options.requestRender;
     this.toast = options.toast ?? (() => {});
+    this.onLegacyPagingFailure = options.onLegacyPagingFailure ?? (() => {});
     this.fallbackWidth = options.fallbackWidth ?? 80;
     this.followingEnd = options.isFollowingEnd ?? (() => false);
     this.onPageInserted = options.onPageInserted ?? (() => {});
@@ -152,10 +147,23 @@ export class HistoryTimeline implements Component {
     for (const view of this.turnViews) view.dispose();
   }
 
-  /** Theme change: drop the composed lines and every turn view's width cache. */
+  /**
+   * Theme change: invalidate every composed card. The composite itself deliberately keeps no
+   * line cache — restored cards have their own caches and their async content changes (an
+   * image `readFile`, a section pin) must reach the composed view (H1(c)/D1).
+   */
   invalidate(): void {
-    this.cache = undefined;
     for (const view of this.turnViews) view.invalidate();
+  }
+
+  /**
+   * Rebuilds the Turn views from the `SessionStore` without moving the viewport. Used by the
+   * read-only reconnect refresh (A1), where new items were merged into the data layer and the
+   * mounted views must pick them up.
+   */
+  refresh(): void {
+    this.rebuildViews({ slice: false });
+    this.requestRender();
   }
 
   get isLoadingMore(): boolean {
@@ -169,40 +177,42 @@ export class HistoryTimeline implements Component {
   render(width: number): readonly string[] {
     const effectiveWidth = Math.max(1, Math.floor(width));
     this.lastWidth = effectiveWidth;
-
-    if (
-      this.cache !== undefined &&
-      this.cache.width === effectiveWidth &&
-      this.cache.revision === this.contentRevision &&
-      this.cache.loading === this.loading &&
-      this.cache.failed === this.failed &&
-      this.cache.cursor === this.store.nextCursor &&
-      this.cache.notices === this.store.notices.length
-    ) {
-      return this.cache.lines;
-    }
-
     const lines: string[] = [...this.topArea(effectiveWidth)];
-    for (const view of this.turnViews) lines.push(...view.render(effectiveWidth));
+    const hitRows: { view: HistoryTurnView; start: number; end: number }[] = [];
+    for (const view of this.turnViews) {
+      const rendered = view.render(effectiveWidth);
+      if (rendered.length > 0) hitRows.push({ view, start: lines.length, end: lines.length + rendered.length });
+      lines.push(...rendered);
+    }
     lines.push(...this.noticeLines(effectiveWidth));
-    this.cache = {
-      width: effectiveWidth,
-      revision: this.contentRevision,
-      loading: this.loading,
-      failed: this.failed,
-      cursor: this.store.nextCursor,
-      notices: this.store.notices.length,
-      lines,
-    };
+    this.hitRows = hitRows;
     return lines;
   }
 
-  /** Clicking the top entry loads older turns even before the auto-prefetch threshold. */
+  /**
+   * Clicking the top entry loads older turns even before the auto-prefetch threshold.
+   * Everything else is forwarded into the composed Turn view by row offset: restored cards are
+   * not layout boxes of their own (they render inside this single component), so without this
+   * their headers could never be clicked (`timeline-layout.md:65`, H1(a)).
+   */
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-    if (event.type !== "click" || event.button !== "left" || event.y !== 0) return undefined;
-    if (!this.pager.canLoadOlder || this.loading) return undefined;
-    void this.loadOlder();
-    return { handled: true };
+    if (event.type === "click" && event.button === "left" && event.y === 0) {
+      if (!this.pager.canLoadOlder || this.loading) return undefined;
+      void this.loadOlder();
+      return { handled: true };
+    }
+    const row = this.hitRows.find((entry) => event.y >= entry.start && event.y < entry.end);
+    if (row === undefined) return undefined;
+    return row.view.handleMouse({ ...event, y: event.y - row.start });
+  }
+
+  /**
+   * Cards mounted by this composite, in document order. `app.mountedCards()` spans both mount
+   * modes so `Ctrl+O`, `codex.card-next/prev`, `[全文]`, `/expand-all` and the selection sync
+   * see restored cards too (H1(b)).
+   */
+  mountedCards(): readonly BaseCard[] {
+    return this.turnViews.flatMap((view) => view.cards());
   }
 
   /**
@@ -263,7 +273,11 @@ export class HistoryTimeline implements Component {
         this.failed = false;
         // Safe moment for the app's mount-window collapse check (spec §2.2).
         this.onPageInserted();
-      } else if (outcome.kind === "legacy-unsupported" || outcome.kind === "error") {
+      } else if (outcome.kind === "legacy-unsupported") {
+        this.failed = true;
+        this.toast(outcome.message);
+        this.onLegacyPagingFailure(outcome.message);
+      } else if (outcome.kind === "error") {
         this.failed = true;
         this.toast(outcome.message);
       }
@@ -300,7 +314,6 @@ export class HistoryTimeline implements Component {
   private mountTurns(turns: readonly SessionTurn[]): void {
     this.turnViews = turns.map((turn) => new HistoryTurnView(turn, this.cardContext, this.imageActions));
     this.turnViewIds = turns.map((turn) => turn.id);
-    this.contentRevision += 1;
   }
 
   private scheduleMountSlice(): void {
@@ -338,7 +351,6 @@ export class HistoryTimeline implements Component {
     const addedLines = views.reduce((total, view) => total + view.render(width).length, 0);
     this.turnViews = [...views, ...this.turnViews];
     this.turnViewIds = [...slice.map((turn) => turn.id), ...this.turnViewIds];
-    this.contentRevision += 1;
     if (!following) {
       const scroll = this.scroll();
       scroll.settleLayout?.();
@@ -463,7 +475,6 @@ export class HistoryTimeline implements Component {
 
     this.turnViews = remainingViews;
     this.turnViewIds = remainingIds;
-    this.contentRevision += 1;
     this.requestRender();
     return removed;
   }
@@ -494,7 +505,6 @@ export class HistoryTimeline implements Component {
 
     this.turnViews = [...rebuilt, ...this.turnViews];
     this.turnViewIds = [...rebuiltIds, ...this.turnViewIds];
-    this.contentRevision += 1;
     this.requestRender();
     return { turnIds: take, addedLines };
   }
@@ -538,12 +548,17 @@ export class HistoryTimeline implements Component {
   }
 }
 
-/** One restored Turn; its cards are built once from the snapshot and cached by width. */
+/**
+ * One restored Turn; its cards are built once from the snapshot and each keeps its own
+ * `render(width)` cache. The view itself only concatenates those cached rows (no line cache),
+ * so a card's pin/selection/async-content change is visible on the next frame.
+ */
 class HistoryTurnView implements Component {
   private readonly views: readonly Component[];
   /** `startView` is the index of the first component rendered for `itemId`. */
   private readonly itemStarts: readonly { readonly itemId: string; readonly startView: number }[];
-  private cache: { width: number; lines: readonly string[] } | undefined;
+  /** Composed-row ranges of the last render, for forwarding mouse events by offset. */
+  private hitRows: { readonly view: Component; readonly start: number; readonly end: number }[] = [];
 
   constructor(turn: SessionTurn, context: CardContext, imageActions: HistoryImageActions) {
     const views: Component[] = [];
@@ -607,6 +622,11 @@ class HistoryTurnView implements Component {
     return this.views.filter((view) => !(view instanceof StaticLines)).length;
   }
 
+  /** Selectable structured cards of this Turn, in document order (`BaseCard` seam). */
+  cards(): readonly BaseCard[] {
+    return this.views.filter((view): view is BaseCard => view instanceof BaseCard);
+  }
+
   /** Stable item ids owned by this Turn, in document order (pin/selection accounting). */
   itemIds(): readonly string[] {
     return this.itemStarts.map((entry) => entry.itemId);
@@ -624,7 +644,6 @@ class HistoryTurnView implements Component {
   }
 
   invalidate(): void {
-    this.cache = undefined;
     for (const view of this.views) view.invalidate();
   }
 
@@ -637,13 +656,26 @@ class HistoryTurnView implements Component {
 
   render(width: number): readonly string[] {
     const effectiveWidth = Math.max(1, Math.floor(width));
-    if (this.cache?.width === effectiveWidth) return this.cache.lines;
-
     const lines: string[] = [];
-    for (const view of this.views) lines.push(...view.render(effectiveWidth));
-
-    this.cache = { width: effectiveWidth, lines };
+    const hitRows: { view: Component; start: number; end: number }[] = [];
+    for (const view of this.views) {
+      const rendered = view.render(effectiveWidth);
+      if (rendered.length > 0) hitRows.push({ view, start: lines.length, end: lines.length + rendered.length });
+      lines.push(...rendered);
+    }
+    this.hitRows = hitRows;
     return lines;
+  }
+
+  /** Forwards a click into the card that owns the row, like `MermaidMarkdownBody`. */
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    const row = this.hitRows.find((entry) => event.y >= entry.start && event.y < entry.end);
+    if (row === undefined) return undefined;
+    const target = row.view as Component & {
+      handleMouse?: (mouse: TuiMouseEvent) => TuiMouseEventResult | undefined;
+    };
+    if (typeof target.handleMouse !== "function") return undefined;
+    return target.handleMouse({ ...event, y: event.y - row.start });
   }
 }
 
@@ -651,11 +683,18 @@ class HistoryTurnView implements Component {
 class StaticLines implements Component {
   constructor(private readonly source: readonly string[]) {}
 
-  invalidate(): void {}
+  private cache: { readonly width: number; readonly lines: readonly string[] } | undefined;
+
+  invalidate(): void {
+    this.cache = undefined;
+  }
 
   render(width: number): readonly string[] {
     const effectiveWidth = Math.max(1, Math.floor(width));
-    return this.source.map((line) => pad(line, effectiveWidth));
+    if (this.cache?.width === effectiveWidth) return this.cache.lines;
+    const lines = this.source.map((line) => pad(line, effectiveWidth));
+    this.cache = { width: effectiveWidth, lines };
+    return lines;
   }
 }
 

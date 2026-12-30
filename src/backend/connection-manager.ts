@@ -12,6 +12,7 @@ import type {
 } from "./backend.js";
 import { ConnectionLostError } from "./backend.js";
 import { CodexBackend, type BackendTransport, type CodexBackendOptions } from "./codex-backend.js";
+import { messageOf } from "../errors.js";
 
 /**
  * Connection state machine for the dedicated `codex app-server` child
@@ -714,9 +715,6 @@ function isTimeoutError(error: unknown): boolean {
   return error instanceof Error && /timed out/i.test(error.message);
 }
 
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 /** `stdout` "end" only exists on a readable stream; guard for test doubles. */
 function onStreamEnd(stream: BackendTransport["stdout"], callback: () => void): () => void {

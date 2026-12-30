@@ -1,4 +1,5 @@
 import type { SessionItem, SessionTurn } from "../backend/session-store.js";
+import { mcpImageMarker, summarizeMcpResult } from "./mcp-content.js";
 
 /**
  * Full-card search (`/search-full`, `search-and-export.md` §1.2).
@@ -44,15 +45,19 @@ export function itemSearchText(item: SessionItem): string {
       return item.command === "" ? item.aggregatedOutput : `${item.command}\n${item.aggregatedOutput}`;
     case "fileChange":
       return item.changes.map((change) => `${change.path}\n${change.diff}`).join("\n");
-    case "mcpToolCall":
+    case "mcpToolCall": {
+      const result = summarizeMcpResult(item.result);
+      const images = result.images.map((mime) => mcpImageMarker(mime)).join("\n");
       return [
         `${item.server}/${item.tool}`,
         safeJson(item.arguments),
-        mcpResultText(item.result),
+        result.text === "" ? "" : [result.text, images].filter((part) => part !== "").join("\n"),
+        images === "" || result.text !== "" ? "" : images,
         item.error?.message ?? "",
       ]
         .filter((part) => part !== "")
         .join("\n");
+    }
     case "webSearch":
       return [item.query, safeJson(item.results)].filter((part) => part !== "").join("\n");
     case "plan":
@@ -119,20 +124,6 @@ export function describeItem(item: SessionItem): string {
     case "other":
       return truncate(item.itemType);
   }
-}
-
-function mcpResultText(result: unknown): string {
-  if (typeof result !== "object" || result === null) return "";
-  const content = (result as { content?: unknown }).content;
-  if (!Array.isArray(content)) return safeJson(result);
-  const parts: string[] = [];
-  for (const entry of content) {
-    if (typeof entry !== "object" || entry === null) continue;
-    const record = entry as Record<string, unknown>;
-    if (typeof record.text === "string") parts.push(record.text);
-    else if (typeof record.type === "string" && record.type !== "text") parts.push(`[${record.type}]`);
-  }
-  return parts.join("\n");
 }
 
 function firstLine(text: string): string {

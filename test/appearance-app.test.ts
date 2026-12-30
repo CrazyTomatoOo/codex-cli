@@ -512,7 +512,9 @@ describe("full-view overlay integration", () => {
     const row = screenRows(harness.app).findIndex((line) => line.includes("$ echo hello"));
     assert.ok(row >= 0, "the command card is on screen");
 
-    const x = 100 - 3;
+    // Click the [全文] button's own hit region (the header also has [复制] and 展开/收起).
+    const line = screenRows(harness.app)[row] ?? "";
+    const x = visibleWidth(line.slice(0, line.indexOf("全文"))) + 1;
     harness.terminal.feed(`\x1b[<0;${String(x)};${String(row + 1)}M`);
     harness.terminal.feed(`\x1b[<0;${String(x)};${String(row + 1)}m`);
     harness.app.renderNow();

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
 
-import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 
 import type { ClipboardDeps } from "../src/clipboard.js";
 import { createApp, type App, type AppExit, type CreateAppOptions } from "../src/ui/app.js";
@@ -210,8 +210,10 @@ function tallMountedPage(count: number): Record<string, unknown>[] {
 function locateInFrame(harness: Harness, needle: string): { row: number; column: number } | undefined {
   const rows = screenRows(harness.app);
   for (let row = 0; row < rows.length; row++) {
-    const column = (rows[row] ?? "").indexOf(needle);
-    if (column !== -1) return { row, column };
+    const line = rows[row] ?? "";
+    const index = line.indexOf(needle);
+    // Mouse x is a display column: CJK glyphs before the needle occupy two cells each.
+    if (index !== -1) return { row, column: visibleWidth(line.slice(0, index)) };
   }
   return undefined;
 }
