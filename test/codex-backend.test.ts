@@ -124,6 +124,7 @@ describe("CodexBackend thread/start", () => {
       approvalPolicy: "on-request",
       sandbox: "read-only",
       historyMode: "paginated",
+      modelProvider: "openai",
     });
   });
 
