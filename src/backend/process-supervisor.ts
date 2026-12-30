@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { Readable } from "node:stream";
 
 import { type Clock, systemClock } from "../clock.js";
@@ -68,6 +69,16 @@ function installExitHook(): void {
 /** Synchronously SIGKILLs every tracked group. Used by the `process.on("exit")` fallback. */
 export function killTrackedGroupsSync(): void {
   for (const pid of liveGroups) signalGroupSync(pid, "SIGKILL");
+}
+
+/** Whether any member of the process group still exists. */
+function isGroupAlive(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function signalGroupSync(pid: number, signal: NodeJS.Signals): void {
@@ -206,6 +217,7 @@ export class AppServerSupervisor {
    */
   async stop(): Promise<StopResult> {
     if (this.exitInfo) {
+      await this.reapGroup();
       return { ...this.exitInfo, escalation: "already-exited", elapsedMs: 0 };
     }
     if (this.stopPromise) return this.stopPromise;
@@ -234,7 +246,12 @@ export class AppServerSupervisor {
         // Already closed.
       }
     }
-    if (await this.waitForExit(this.gracefulExitMs)) return finish("stdin-eof");
+    if (await this.waitForExit(this.gracefulExitMs)) {
+      // Even a clean stdin-EOF exit leaves grandchildren behind (measured: `git ls-remote`
+      // survives its app-server parent), so the group is reaped on this path too.
+      await this.reapGroup();
+      return finish("stdin-eof");
+    }
 
     // 2. Group SIGTERM.
     if (this.pid !== undefined) signalGroupSync(this.pid, "SIGTERM");
@@ -245,7 +262,32 @@ export class AppServerSupervisor {
     if (this.pid !== undefined) signalGroupSync(this.pid, "SIGKILL");
     this.log.write("# escalated to SIGKILL (process group)\n");
     await this.waitForExit(this.sigkillGraceMs);
+    await this.reapGroup();
     return finish("sigkill");
+  }
+
+  /**
+   * Signals any process-group member that outlived the direct child. The child is already
+   * gone here, so this cannot affect our own shutdown; it only prevents orphans.
+   */
+  private async reapGroup(): Promise<void> {
+    const pid = this.pid;
+    if (pid === undefined || !isGroupAlive(pid)) return;
+
+    this.log.write("# reaping process-group members that outlived the child\n");
+    signalGroupSync(pid, "SIGTERM");
+    const sigtermDeadline = Date.now() + Math.min(this.sigtermGraceMs, 500);
+    while (Date.now() < sigtermDeadline) {
+      if (!isGroupAlive(pid)) return;
+      await sleep(20);
+    }
+
+    signalGroupSync(pid, "SIGKILL");
+    const sigkillDeadline = Date.now() + Math.min(this.sigkillGraceMs, 500);
+    while (Date.now() < sigkillDeadline) {
+      if (!isGroupAlive(pid)) return;
+      await sleep(20);
+    }
   }
 
   private waitForExit(ms: number): Promise<boolean> {

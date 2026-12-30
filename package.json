@@ -17,7 +17,7 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --import tsx --test test/*.test.ts",
-    "test:pty": "node --import tsx --test test/pty-smoke.test.ts",
+    "test:pty": "npm run build && node --import tsx --test test/pty/pty-smoke.test.ts",
     "protocol:generate": "node scripts/generate-protocol.mjs",
     "dev": "tsx src/cli.ts"
   },

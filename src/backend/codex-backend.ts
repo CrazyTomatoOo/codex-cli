@@ -1,7 +1,7 @@
 import type { Readable } from "node:stream";
 
 import { type Clock } from "../clock.js";
-import { RpcClient, RpcError, type ServerNotification } from "../protocol/rpc-client.js";
+import { RpcClient, RpcError, type InitializeResult, type ServerNotification } from "../protocol/rpc-client.js";
 import { asArray, asRecord, asString, childRecord } from "../protocol/parse.js";
 import type { v2 } from "../protocol/generated/index.js";
 import type {
@@ -50,6 +50,7 @@ export class CodexBackend implements BackendClient {
   private readonly cwd: string;
   private readonly listeners = new Set<BackendEventListener>();
   private readonly maxNonJsonBeforeHandshake: number;
+  private initializeResultValue: InitializeResult | undefined;
   private threadId: string | undefined;
   private handshakeComplete = false;
   private shutdownPromise: Promise<void> | undefined;
@@ -85,7 +86,7 @@ export class CodexBackend implements BackendClient {
     backend.attach();
 
     try {
-      await rpc.handshake();
+      backend.initializeResultValue = await rpc.handshake();
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       const tail = options.transport.stderrTail().trim();
@@ -99,6 +100,11 @@ export class CodexBackend implements BackendClient {
 
     backend.handshakeComplete = true;
     return backend;
+  }
+
+  /** What `initialize` answered: `userAgent`, the server's `codexHome`, platform fields. */
+  get initializeResult(): InitializeResult | undefined {
+    return this.initializeResultValue;
   }
 
   /** Path of the backend's stderr log (for the future `/logs` command). */
