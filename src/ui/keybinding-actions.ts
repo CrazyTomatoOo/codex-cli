@@ -62,6 +62,7 @@ export const CUSTOM_KEYBINDING_ACTIONS: readonly KeybindingAction[] = [
     scope: "global",
     description: "复制完整会话 Markdown 到剪贴板（/export-clipboard）",
   },
+  { id: "codex.reconnect", defaultKeys: [], scope: "global", description: "重新连接后台进程（/reconnect）" },
 ];
 
 export function findKeybindingAction(id: string): KeybindingAction | undefined {

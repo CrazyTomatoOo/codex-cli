@@ -24,7 +24,7 @@ import type {
   TurnTerminalStatus,
   UserRequestKind,
 } from "./backend.js";
-import { BackendRequestError } from "./backend.js";
+import { BackendRequestError, ConnectionLostError } from "./backend.js";
 import { parseFileChanges } from "./session-store.js";
 import { buildUserInput } from "./user-input.js";
 import { parseElicitationRequest, parseUserInputRequest } from "./user-questions.js";
@@ -58,7 +58,15 @@ export interface CodexBackendOptions {
   handshakeTimeoutMs?: number;
   /** Non-JSON stdout lines tolerated before the handshake completes (spec: >20 fails). */
   maxNonJsonLinesBeforeHandshake?: number;
+  /**
+   * Called once when the protocol connection becomes unusable without `shutdown()` having
+   * been requested (stdin EPIPE, a stdout stream failure, an invalid-line overflow, …).
+   * The reconnect state machine owns reacting to it (`reconnect-and-retry.md` §1.2).
+   */
+  onClosed?: (reason: Error) => void;
 }
+
+export { ConnectionLostError } from "./backend.js";
 
 export class CodexBackend implements BackendClient {
   private readonly rpc: RpcClient;
@@ -71,13 +79,17 @@ export class CodexBackend implements BackendClient {
   private initializeResultValue: InitializeResult | undefined;
   private threadId: string | undefined;
   private handshakeComplete = false;
+  private readonly onClosed: ((reason: Error) => void) | undefined;
   private shutdownPromise: Promise<void> | undefined;
+  private closingIntentionally = false;
+  private closedNotified = false;
 
   private constructor(options: CodexBackendOptions, rpc: RpcClient) {
     this.rpc = rpc;
     this.transport = options.transport;
     this.cwd = options.cwd;
     this.maxNonJsonBeforeHandshake = options.maxNonJsonLinesBeforeHandshake ?? 20;
+    this.onClosed = options.onClosed;
   }
 
   /**
@@ -98,6 +110,7 @@ export class CodexBackend implements BackendClient {
       ...(options.handshakeTimeoutMs === undefined ? {} : { handshakeTimeoutMs: options.handshakeTimeoutMs }),
       onInvalidLine: (line, error, count) => backend?.handleInvalidLine(line, error, count),
       onProtocolViolation: (message) => options.transport.logLine(`# protocol violation: ${message}`),
+      onClose: (reason) => backend?.handleClosed(reason),
     });
 
     backend = new CodexBackend(options, rpc);
@@ -128,6 +141,10 @@ export class CodexBackend implements BackendClient {
   /** Path of the backend's stderr log (for the future `/logs` command). */
   get logPath(): string | undefined {
     return this.transport.logPath;
+  }
+
+  get pendingRequestCount(): number {
+    return this.rpc.pendingRequestCount;
   }
 
   onEvent(listener: BackendEventListener): () => void {
@@ -226,6 +243,16 @@ export class CodexBackend implements BackendClient {
     return this.rpc.request<T>(method, params);
   }
 
+  /** One request with its own deadline (the reconnect heartbeat ping, §1.3). */
+  requestWithTimeout<T = unknown>(method: string, params: unknown, timeoutMs: number): Promise<T> {
+    return this.rpc.request<T>(method, params, { timeoutMs });
+  }
+
+  /** Drops the protocol connection without touching the process (the caller reaps it). */
+  disconnect(reason: Error = new ConnectionLostError("codex app-server connection lost")): void {
+    this.rpc.close(reason);
+  }
+
   answerServerRequest(requestId: RequestId, result: unknown): void {
     const key = String(requestId);
     const resolve = this.serverRequestReplies.get(key);
@@ -248,6 +275,7 @@ export class CodexBackend implements BackendClient {
 
   async shutdown(): Promise<void> {
     if (this.shutdownPromise) return this.shutdownPromise;
+    this.closingIntentionally = true;
     this.rpc.close(new Error("codex app-server shutting down"));
     this.shutdownPromise = (async () => {
       try {
@@ -270,7 +298,11 @@ export class CodexBackend implements BackendClient {
 
     this.transport.onExit((exit) => {
       this.emit({ type: "backend-exited", expected: exit.expected, code: exit.code, signal: exit.signal });
-      this.rpc.close(new Error(`codex app-server exited (code=${String(exit.code)} signal=${String(exit.signal)})`));
+      this.rpc.close(
+        new ConnectionLostError(
+          `codex app-server exited (code=${String(exit.code)} signal=${String(exit.signal)})`,
+        ),
+      );
     });
   }
 
@@ -374,6 +406,12 @@ export class CodexBackend implements BackendClient {
         new Error(`app-server wrote ${count} non-JSON stdout lines before the handshake completed`),
       );
     }
+  }
+
+  private handleClosed(reason: Error): void {
+    if (this.closedNotified || this.closingIntentionally) return;
+    this.closedNotified = true;
+    this.onClosed?.(reason);
   }
 
   private handleNotification(notification: ServerNotification): void {

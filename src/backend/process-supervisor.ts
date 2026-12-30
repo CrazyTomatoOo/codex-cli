@@ -108,6 +108,7 @@ export class AppServerSupervisor {
   private readonly sigtermGraceMs: number;
   private readonly sigkillGraceMs: number;
   private readonly exitListeners = new Set<(exit: SupervisorExit) => void>();
+  private readonly writeErrorListeners = new Set<(error: Error) => void>();
   private readonly exitWaiters = new Set<() => void>();
   private exitInfo: SupervisorExit | undefined;
   private expected = false;
@@ -192,8 +193,23 @@ export class AppServerSupervisor {
       return;
     }
     stdin.write(line, (error) => {
-      if (error) this.log.write(`# stdin write failed: ${error.message}\n`);
+      if (!error) return;
+      this.log.write(`# stdin write failed: ${error.message}\n`);
+      this.reportWriteError(error);
     });
+  }
+
+  /** Immediate process-group SIGKILL for the reconnect path (spec §2: no graceful wait). */
+  kill(): void {
+    if (this.pid === undefined) return;
+    this.log.write("# immediate SIGKILL requested (process group)\n");
+    signalGroupSync(this.pid, "SIGKILL");
+  }
+
+  /** Reports asynchronous stdin write failures (`EPIPE`, `ERR_STREAM_DESTROYED`, …). */
+  onWriteError(listener: (error: Error) => void): () => void {
+    this.writeErrorListeners.add(listener);
+    return () => this.writeErrorListeners.delete(listener);
   }
 
   /** Appends a diagnostic line (e.g. tolerated non-JSON stdout) to the backend log. */
@@ -319,6 +335,7 @@ export class AppServerSupervisor {
 
     this.child.stdin?.on("error", (error: Error) => {
       this.log.write(`# stdin stream error: ${error.message}\n`);
+      this.reportWriteError(error);
     });
     this.stdout.on("error", (error: Error) => {
       this.log.write(`# stdout stream error: ${error.message}\n`);
@@ -343,6 +360,16 @@ export class AppServerSupervisor {
         }
       }
     });
+  }
+
+  private reportWriteError(error: Error): void {
+    for (const listener of [...this.writeErrorListeners]) {
+      try {
+        listener(error);
+      } catch {
+        // A listener throwing must not break process teardown.
+      }
+    }
   }
 }
 

@@ -62,6 +62,7 @@ export class McpCard extends BaseCard {
   private resultImages: McpImagePayload[];
   private errorMessage: string | null;
   private document: FullViewDocument | undefined;
+  private interrupted = false;
 
   constructor(options: McpCardOptions) {
     super({ ...options, autoOpen: () => false });
@@ -82,6 +83,13 @@ export class McpCard extends BaseCard {
 
   get arguments(): unknown {
     return this.args;
+  }
+
+  /** Ended by a disconnect: keep the amber/grey interrupted style, not a red failure. */
+  markInterrupted(): void {
+    if (this.interrupted) return;
+    this.interrupted = true;
+    this.contentChanged();
   }
 
   update(patch: {
@@ -173,6 +181,7 @@ export class McpCard extends BaseCard {
   }
 
   private badge(theme: Theme): string {
+    if (this.interrupted) return theme.muted("◼ 已中断");
     switch (this.status) {
       case "inProgress":
         return theme.amber("⠋ 运行中");

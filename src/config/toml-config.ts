@@ -30,6 +30,12 @@ export interface AppearanceConfig {
 export interface TuiConfig {
   readonly appearance: AppearanceConfig;
   readonly themes: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  readonly notifications?: NotificationsConfig;
+}
+
+export interface NotificationsConfig {
+  /** Best-effort desktop notifications (`reconnect-and-retry.md` §4.3); default true. */
+  readonly desktop: boolean;
 }
 
 /** Partial input accepted by `writeTuiConfig`; unspecified fields are preserved from disk. */
@@ -46,6 +52,7 @@ export const DEFAULT_TUI_CONFIG: TuiConfig = {
     defaultDensity: "standard",
   },
   themes: {},
+  notifications: { desktop: true },
 };
 
 export const TUI_CONFIG_FILE_NAME = "tui.toml";
@@ -91,6 +98,8 @@ export async function readTuiConfig(options: { configHome: string }): Promise<Lo
   const root = asRecord(table);
   const appearance = asRecord(root?.appearance);
   const themes = parseThemes(root?.themes);
+  const notifications = asRecord(root?.notifications);
+  const desktop = notifications?.desktop;
 
   const cardStyle = readEnum(
     appearance?.card_style,
@@ -131,6 +140,9 @@ export async function readTuiConfig(options: { configHome: string }): Promise<Lo
     config: {
       appearance: { theme, cardStyle, contextIndicator, defaultDensity },
       themes,
+      notifications: {
+        desktop: typeof desktop === "boolean" ? desktop : DEFAULT_TUI_CONFIG.notifications?.desktop ?? true,
+      },
     },
     warnings,
     path,

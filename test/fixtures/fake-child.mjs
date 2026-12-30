@@ -13,10 +13,20 @@
  *   FAKE_CHILD_EXIT_AFTER_MS      exit on this timer
  *   FAKE_CHILD_EXIT_CODE          exit code (default 0)
  */
-import { appendFileSync } from "node:fs";
+import { appendFileSync, closeSync } from "node:fs";
 import { spawn } from "node:child_process";
 
 const keepAlive = () => setInterval(() => {}, 1_000);
+
+if (process.env.FAKE_CHILD_CLOSE_STDIN === "1") {
+  // Force the parent's next writes to fail with EPIPE / ERR_STREAM_DESTROYED.
+  process.stdin.destroy();
+  try {
+    closeSync(0);
+  } catch {
+    // Already closed.
+  }
+}
 
 const pidFile = process.env.FAKE_CHILD_PID_FILE;
 if (pidFile) appendFileSync(pidFile, `${process.pid}\n`);
