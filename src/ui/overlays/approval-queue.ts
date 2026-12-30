@@ -183,6 +183,8 @@ export class ApprovalQueue {
       anchor: "center",
       margin: 1,
     });
+    // The map entry owns the presentation handle (and the timers a future wizard slice adds).
+    entry.presentation = handle;
     this.active = { entry, dialog, handle };
     if (this.interrupting) dialog.setInterrupting(true);
   }

@@ -71,13 +71,16 @@ function commandOption(decision: unknown): ApprovalOption | undefined {
 
   const execpolicy = asRecord(record.acceptWithExecpolicyAmendment);
   if (execpolicy !== undefined) {
-    const rules = asArray(execpolicy.execpolicy_amendment) ?? [];
-    const ruleText = rules.map((rule) => asString(rule) ?? "").join(" ");
+    const rules = (asArray(execpolicy.execpolicy_amendment) ?? []).flatMap((rule) => {
+      const text = asString(rule);
+      return text === undefined ? [] : [text];
+    });
+    const ruleText = JSON.stringify(rules);
     return {
       id: "acceptWithExecpolicyAmendment",
       hotkey: "p",
       label: "保存执行规则并允许",
-      description: `持久写入 execpolicy · 规则: ${ruleText === "" ? "(空)" : ruleText}`,
+      description: `持久写入 execpolicy · 规则: ${ruleText}`,
       result: { decision },
     };
   }

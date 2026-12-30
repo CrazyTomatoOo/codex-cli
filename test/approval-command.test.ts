@@ -128,7 +128,7 @@ describe("CommandApprovalDialog decision list", () => {
     const text = harness.plain();
 
     assert.match(text, /\[p\] 保存执行规则并允许/);
-    assert.match(text, /规则: git status/);
+    assert.match(text, /规则: \["git","status"\]/);
 
     harness.press("p");
     assert.deepEqual(harness.results, [{ decision: rule }]);

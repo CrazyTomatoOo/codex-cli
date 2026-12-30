@@ -217,10 +217,19 @@ describe("app approval queue", () => {
     app.renderNow();
     assert.deepEqual(answers(harness), [], "buttons are disabled while interrupting");
 
+    // `turn/completed` is the fallback sweep when `serverRequest/resolved` never arrives.
+    backend.emit({ type: "turn-completed", threadId: THREAD.threadId, turnId: "turn-1", status: "interrupted" });
+    app.renderNow();
+    assert.doesNotMatch(screenText(app), /echo request-1/);
+    assert.deepEqual(answers(harness), [{ requestId: 1, result: { decision: "decline" } }]);
+
+    backend.emit({ type: "server-request-resolved", threadId: THREAD.threadId, requestId: 1 });
+    app.renderNow();
+
     backend.emit({ type: "server-request-resolved", threadId: THREAD.threadId, requestId: 1 });
     app.renderNow();
     assert.doesNotMatch(screenText(app), /⟳ 正在中断/);
-    assert.doesNotMatch(screenText(app), /echo request-1/);
+    assert.deepEqual(answers(harness), [{ requestId: 1, result: { decision: "decline" } }]);
   });
 
   it("keeps streaming the timeline while a dialog is open", async () => {
