@@ -381,7 +381,9 @@ export class ImageCard implements Component {
     if (this.base64Data === null) return null;
     const target = this.context.density === "verbose" ? KITTY_VERBOSE_MAX_COLUMNS : KITTY_STANDARD_MAX_COLUMNS;
     const maxWidthCells = Math.max(1, Math.min(width - 2, target));
-    const maxHeightCells = Math.max(6, Math.floor(this.context.viewportRows() * 0.5));
+    // Strictly half the viewport (spec §3 image row): no minimum that could exceed it on a
+    // very short terminal; `Image` itself clamps to at least one row.
+    const maxHeightCells = Math.max(1, Math.floor(this.context.viewportRows() * 0.5));
     const key = `${String(maxWidthCells)}x${String(maxHeightCells)}`;
     if (this.kittyCache?.key === key) return this.kittyCache.image;
 

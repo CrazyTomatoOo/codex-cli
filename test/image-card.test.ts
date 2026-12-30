@@ -168,6 +168,11 @@ describe("ImageCard Kitty inline", () => {
     card.invalidate();
     const second = card.render(100).find((line) => line.includes("\x1b_G")) ?? "";
     assert.ok(Number(/r=(\d+)/.exec(second)?.[1]) <= 11, "recomputed for the smaller viewport");
+
+    rows = 8;
+    card.invalidate();
+    const tiny = card.render(100).find((line) => line.includes("\x1b_G")) ?? "";
+    assert.ok(Number(/r=(\d+)/.exec(tiny)?.[1]) <= 4, "a tiny viewport is still capped at half");
   });
 });
 
