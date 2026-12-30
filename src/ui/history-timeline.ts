@@ -57,6 +57,11 @@ export interface HistoryTimelineOptions {
   scroll: () => ScrollPort;
   requestRender: () => void;
   toast?: (message: string) => void;
+  /**
+   * A `legacy-unsupported` paging failure (`lifecycle-and-resume.md` §4.3): the app appends a
+   * notice carrying the one-click `thread/fork` entry the spec asks for.
+   */
+  onLegacyPagingFailure?: (message: string) => void;
   /** Width used if `loadOlder` runs before the first render. */
   fallbackWidth?: number;
   /** App-level image overlay, injected so restored images open the same viewer as live ones. */
@@ -91,6 +96,7 @@ export class HistoryTimeline implements Component {
   private readonly scroll: () => ScrollPort;
   private readonly requestRender: () => void;
   private readonly toast: (message: string) => void;
+  private readonly onLegacyPagingFailure: (message: string) => void;
   private readonly fallbackWidth: number;
   private readonly imageActions: HistoryImageActions;
   private readonly followingEnd: () => boolean;
@@ -125,6 +131,7 @@ export class HistoryTimeline implements Component {
     this.scroll = options.scroll;
     this.requestRender = options.requestRender;
     this.toast = options.toast ?? (() => {});
+    this.onLegacyPagingFailure = options.onLegacyPagingFailure ?? (() => {});
     this.fallbackWidth = options.fallbackWidth ?? 80;
     this.followingEnd = options.isFollowingEnd ?? (() => false);
     this.onPageInserted = options.onPageInserted ?? (() => {});
@@ -268,7 +275,11 @@ export class HistoryTimeline implements Component {
         this.failed = false;
         // Safe moment for the app's mount-window collapse check (spec §2.2).
         this.onPageInserted();
-      } else if (outcome.kind === "legacy-unsupported" || outcome.kind === "error") {
+      } else if (outcome.kind === "legacy-unsupported") {
+        this.failed = true;
+        this.toast(outcome.message);
+        this.onLegacyPagingFailure(outcome.message);
+      } else if (outcome.kind === "error") {
         this.failed = true;
         this.toast(outcome.message);
       }

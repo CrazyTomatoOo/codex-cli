@@ -492,3 +492,26 @@ describe("HistoryTimeline restored cards are interactive (H1/D1)", () => {
     await rm(dir, { recursive: true, force: true });
   });
 });
+
+describe("HistoryTimeline legacy paging failure (A3)", () => {
+  it("reports the legacy failure so the app can offer the thread/fork entry", async () => {
+    const store = restoredStore("NEWER", "cursor-1");
+    const pager = new StubPager();
+    pager.canLoadOlder = true;
+    pager.loadOlderPage = () => Promise.resolve({ kind: "legacy-unsupported", message: "thread not loaded" });
+    const reported: string[] = [];
+    const timeline = new HistoryTimeline({
+      store,
+      pager,
+      scroll: () => new FakeScroll(),
+      requestRender: () => {},
+      toast: () => {},
+      onLegacyPagingFailure: (message) => reported.push(message),
+    });
+
+    await timeline.loadOlder();
+
+    assert.deepEqual(reported, ["thread not loaded"]);
+    assert.equal(timeline.loadFailed, true, "the retry entry stays available");
+  });
+});

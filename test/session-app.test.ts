@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 
 import type { ThreadStartInfo } from "../src/backend/backend.js";
 import { createApp, type App, type AppExit } from "../src/ui/app.js";
@@ -57,6 +57,25 @@ async function makeApp(threadInfo: ThreadStartInfo = THREAD_INFO): Promise<Harne
 
 const screenText = (app: App): string =>
   app.screenLines().map((line) => stripTerminalSequences(line)).join("\n");
+
+const screenRows = (app: App): string[] => app.screenLines().map((line) => stripTerminalSequences(line));
+
+/** Row plus display column (0-based) of the first occurrence of `needle`. */
+function locate(app: App, needle: string): { row: number; column: number } {
+  const rows = screenRows(app);
+  for (let row = 0; row < rows.length; row++) {
+    const index = (rows[row] ?? "").indexOf(needle);
+    if (index >= 0) return { row, column: visibleWidth((rows[row] ?? "").slice(0, index)) };
+  }
+  throw new Error(`text not found in frame: ${needle}\n${rows.join("\n")}`);
+}
+
+function clickAt(harness: Harness, target: { row: number; column: number }): void {
+  const x = target.column + 1;
+  const y = target.row + 1;
+  harness.terminal.feed(`\x1b[<0;${String(x)};${String(y)}M`);
+  harness.terminal.feed(`\x1b[<0;${String(x)};${String(y)}m`);
+}
 
 async function slash(harness: Harness, command: string): Promise<void> {
   harness.terminal.type(command);
@@ -420,6 +439,53 @@ describe("session app: /new", () => {
     harness.terminal.pressEnter();
     await flush();
     assert.equal(harness.backend.turns.at(-1)?.text, "fresh start");
+
+    await quit(harness);
+  });
+});
+describe("session app: one-click fork entries (A3)", () => {
+  it("forks from the read-only banner entry", async () => {
+    const harness = await makeApp();
+    harness.backend.resumeError = new RpcError(-32600, "thread already has an active writer");
+    harness.backend.respond("thread/turns/list", page([historyTurn("t1", "READONLY CONTENT")]));
+    await slash(harness, `/resume ${RESUMED_THREAD}`);
+    harness.terminal.type("2"); // read-only view
+    await flush();
+    await flush();
+    harness.app.renderNow();
+    assert.match(screenText(harness.app), /只读模式 · 仅供浏览历史/);
+
+    // The forked thread restores its (empty) page.
+    harness.backend.respond("thread/turns/list", page([]));
+    clickAt(harness, locate(harness.app, "[分叉为新会话继续]"));
+    await flush();
+    await flush();
+    harness.app.renderNow();
+
+    assert.equal(harness.backend.forkCalls.length, 1, "the banner entry calls thread/fork");
+    assert.equal(harness.backend.forkCalls[0]?.threadId, RESUMED_THREAD);
+    assert.doesNotMatch(screenText(harness.app), /只读模式 · 仅供浏览历史/, "the fork is a writable session");
+
+    await quit(harness);
+  });
+
+  it("offers thread/fork when the legacy session cannot be paginated", async () => {
+    const harness = await makeApp();
+    harness.backend.resumeError = new RpcError(-32600, "thread not loaded");
+    await slash(harness, `/resume ${RESUMED_THREAD}`);
+
+    const text = screenText(harness.app);
+    assert.match(text, /该旧格式会话无法直接分页/);
+    assert.match(text, /\[分叉为新会话\]/, "the notice carries the one-click fork entry");
+
+    harness.backend.respond("thread/turns/list", page([]));
+    clickAt(harness, locate(harness.app, "[分叉为新会话]"));
+    await flush();
+    await flush();
+    harness.app.renderNow();
+
+    assert.equal(harness.backend.forkCalls.length, 1);
+    assert.match(screenText(harness.app), /已分叉为新会话/);
 
     await quit(harness);
   });

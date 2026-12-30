@@ -415,7 +415,15 @@ class TuiApp implements App {
     this.currentThread = info;
     this.session = new SessionStore({ threadId: info.threadId, historyMode: info.historyMode });
     this.pager = new HistoryPager({ port: options.backend, store: this.session });
-    this.readOnlyBanner = new ReadOnlyBanner();
+    this.readOnlyBanner = new ReadOnlyBanner({
+      // `lifecycle-and-resume.md` §4.4: one click forks a copy and continues there.
+      onFork: () => {
+        void this.forkCurrentSession();
+      },
+      requestRender: () => this.requestRender(),
+      style: dim,
+      actionStyle: (text) => this.themeManager.theme.accent(text),
+    });
 
     // §1: the single manager exists **before** any component. `Editor` and the alt screen's
     // built-in listeners both call `getKeybindings()`, so they must see the same config.
@@ -2421,8 +2429,28 @@ class TuiApp implements App {
     });
   }
 
-  private appendNotice(text: string, style: (value: string) => string): void {
-    this.appendToTimeline(new NoticeCard(text, { style, palette: this.palette }));
+  private appendNotice(
+    text: string,
+    style: (value: string) => string,
+    action?: { readonly label: string; readonly onClick: () => void },
+  ): void {
+    this.appendToTimeline(
+      new NoticeCard(text, {
+        style,
+        palette: this.palette,
+        ...(action === undefined ? {} : { action }),
+      }),
+    );
+  }
+
+  /** `[分叉为新会话]`: the legacy session is unpaginatable, so continue in a fork. */
+  private forkEntry(): { readonly label: string; readonly onClick: () => void } {
+    return {
+      label: "[分叉为新会话]",
+      onClick: () => {
+        void this.forkCurrentSession();
+      },
+    };
   }
 
   /** Appends with the 1 blank line the timeline spec asks for between items. */
@@ -3177,7 +3205,8 @@ class TuiApp implements App {
         this.showConflictDialog("provider-mismatch", threadId, outcome.message);
         return;
       case "legacy-unsupported":
-        this.appendNotice(`⚠ ${outcome.message}`, this.palette.warn);
+        // `lifecycle-and-resume.md` §4.3: explain and offer the thread/fork entry.
+        this.appendNotice(`⚠ ${outcome.message} · 建议分叉为新会话继续`, this.palette.warn, this.forkEntry());
         this.flash(outcome.message);
         return;
       case "error":
@@ -3404,6 +3433,9 @@ class TuiApp implements App {
       scroll: () => this.scrollPort(),
       requestRender: () => this.requestRender(),
       toast: (message) => this.flash(message),
+      onLegacyPagingFailure: (message) => {
+        this.appendNotice(`⚠ ${message} · 建议分叉为新会话继续`, this.palette.warn, this.forkEntry());
+      },
       openImageViewer: (source) => this.openImageViewer(source),
       openOriginalImage: (path) => this.openOriginalImage(path),
       forceImageFallback: this.forceImageFallback,
