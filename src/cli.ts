@@ -180,6 +180,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<nu
       gate.warning === undefined ? [] : [{ level: "warning", text: gate.warning }],
     tuiConfig: loadedConfig.config,
     configHome,
+    keybindings: loadedConfig.keybindingsRaw,
     codexVersion: gate.version ?? null,
     ...(isConnectionControl(backend) ? { connection: backend } : {}),
     termProgram: env.TERM_PROGRAM,

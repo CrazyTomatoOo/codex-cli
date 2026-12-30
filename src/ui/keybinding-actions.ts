@@ -19,6 +19,7 @@ export type KeybindingScope =
   | "alt-search"
   | "full-view"
   | "approval"
+  | "mcp-url"
   | "search-result";
 
 export interface KeybindingAction {
@@ -33,6 +34,64 @@ export interface KeybindingAction {
 export const SEARCH_RESULT_SCOPE: KeybindingScope = "search-result";
 
 export const CUSTOM_KEYBINDING_ACTIONS: readonly KeybindingAction[] = [
+  // §4.1 — the global / edit-state table. These are the only keys the app consumes globally.
+  {
+    id: "codex.queue-input",
+    defaultKeys: "alt+enter",
+    scope: "global",
+    description: "运行中把当前文本与附件放入待发队列",
+  },
+  { id: "codex.card-mode-enter", defaultKeys: "ctrl+o", scope: "global", description: "进入/退出卡片选择态" },
+  { id: "codex.open-card-full", defaultKeys: "ctrl+g", scope: "global", description: "打开选中卡片的全文查看器" },
+  { id: "codex.density-cycle", defaultKeys: "f5", scope: "global", description: "循环切换信息密度（会话级）" },
+  { id: "codex.defer-request", defaultKeys: "ctrl+t", scope: "global", description: "挂起/恢复当前请求弹窗" },
+  { id: "codex.help-open", defaultKeys: "f1", scope: "global", description: "打开快捷键与 / 命令速查面板" },
+
+  // Command-only actions: reachable from their slash command or a button until the user binds
+  // them (`defaultKeys: []`).
+  { id: "codex.search-full", defaultKeys: [], scope: "global", description: "全文搜索（/search-full）" },
+  { id: "codex.search", defaultKeys: [], scope: "global", description: "内建行搜索（/search）" },
+  { id: "codex.prompt-prev", defaultKeys: [], scope: "global", description: "跳到上一条你的消息" },
+  { id: "codex.prompt-next", defaultKeys: [], scope: "global", description: "跳到下一条你的消息" },
+  { id: "codex.export", defaultKeys: [], scope: "global", description: "导出 Markdown 会话记录（/export）" },
+  {
+    id: "codex.export-clipboard",
+    defaultKeys: [],
+    scope: "global",
+    description: "复制完整会话 Markdown 到剪贴板（/export-clipboard）",
+  },
+  { id: "codex.reconnect", defaultKeys: [], scope: "global", description: "重新连接后台进程（/reconnect）" },
+  { id: "codex.reload-keys", defaultKeys: [], scope: "global", description: "重载 [keybindings] 配置（/reload-keys）" },
+  {
+    id: "codex.expand-collapsed-history",
+    defaultKeys: [],
+    scope: "global",
+    description: "展开已收拢的历史（用户可自行绑键）",
+  },
+
+  // §2.1 — card selection mode. Isolated from the global scope: `tab`, `enter` and `space`
+  // here never affect the Editor because the app only dispatches them while `cardMode` is on.
+  { id: "codex.card-next", defaultKeys: ["down", "j", "tab"], scope: "card-mode", description: "下一张已挂载卡片" },
+  {
+    id: "codex.card-prev",
+    defaultKeys: ["up", "k", "shift+tab"],
+    scope: "card-mode",
+    description: "上一张已挂载卡片",
+  },
+  {
+    id: "codex.card-toggle",
+    defaultKeys: ["enter", "space"],
+    scope: "card-mode",
+    description: "展开/收起选中卡片",
+  },
+  { id: "codex.card-full", defaultKeys: ["f", "ctrl+g"], scope: "card-mode", description: "打开选中卡片全文查看器" },
+  { id: "codex.card-copy", defaultKeys: ["c"], scope: "card-mode", description: "复制选中卡片纯文本" },
+  { id: "codex.card-open-external", defaultKeys: ["o"], scope: "card-mode", description: "外部打开选中卡片的文件/链接" },
+  { id: "codex.card-reset-pins", defaultKeys: ["r"], scope: "card-mode", description: "清除全部手动固定态" },
+  { id: "codex.card-help", defaultKeys: ["?"], scope: "card-mode", description: "打开快捷键速查面板" },
+  { id: "codex.card-exit", defaultKeys: ["escape"], scope: "card-mode", description: "退出卡片选择态，焦点归还输入框" },
+
+  // §4.2 — `/search-full` result overlay only (the library's own search overlay is separate).
   {
     id: "codex.search-next-full",
     defaultKeys: "enter",
@@ -51,18 +110,6 @@ export const CUSTOM_KEYBINDING_ACTIONS: readonly KeybindingAction[] = [
     scope: SEARCH_RESULT_SCOPE,
     description: "向更早多拉 10 轮继续搜",
   },
-  { id: "codex.search-full", defaultKeys: [], scope: "global", description: "全文搜索（/search-full）" },
-  { id: "codex.search", defaultKeys: [], scope: "global", description: "内建行搜索（/search）" },
-  { id: "codex.prompt-prev", defaultKeys: [], scope: "global", description: "跳到上一条你的消息" },
-  { id: "codex.prompt-next", defaultKeys: [], scope: "global", description: "跳到下一条你的消息" },
-  { id: "codex.export", defaultKeys: [], scope: "global", description: "导出 Markdown 会话记录（/export）" },
-  {
-    id: "codex.export-clipboard",
-    defaultKeys: [],
-    scope: "global",
-    description: "复制完整会话 Markdown 到剪贴板（/export-clipboard）",
-  },
-  { id: "codex.reconnect", defaultKeys: [], scope: "global", description: "重新连接后台进程（/reconnect）" },
 ];
 
 export function findKeybindingAction(id: string): KeybindingAction | undefined {

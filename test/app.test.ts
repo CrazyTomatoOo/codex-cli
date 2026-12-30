@@ -138,6 +138,9 @@ describe("app input", () => {
     await slashCommand(harness, "/nope");
     assert.deepEqual(harness.backend.turns, []);
     assert.match(screenText(harness.app), /未知命令/);
+    // §5.2 keeps the unknown command in the Editor, so clear the line before typing /quit.
+    harness.terminal.feed("\x1b");
+    harness.app.renderNow();
 
     await quit(harness);
   });
