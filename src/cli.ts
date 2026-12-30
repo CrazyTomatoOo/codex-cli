@@ -180,6 +180,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<nu
       gate.warning === undefined ? [] : [{ level: "warning", text: gate.warning }],
     tuiConfig: loadedConfig.config,
     configHome,
+    codexVersion: gate.version ?? null,
   });
 
   const exit = await app.start();
