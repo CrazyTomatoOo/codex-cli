@@ -85,6 +85,9 @@
   card_style = "framed"        # framed（V1 细边框卡） | rail（V2 左侧色条无框卡）
   context_indicator = "bar"    # bar（进度条） | ring（圆环）
   default_density = "standard" # 启动默认密度: compact | standard | verbose
+
+  [notifications]
+  desktop = true               # 桌面通知开关（断连熔断与后台审批提醒，见 reconnect-and-retry.md）
   ```
 
 - **内置与自定义主题**：

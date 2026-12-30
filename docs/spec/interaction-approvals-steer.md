@@ -102,7 +102,7 @@
     "threadId": "<threadId>",
     "expectedTurnId": "<当前 activeTurnId>",
     "clientUserMessageId": "<新 UUID v4>",
-    "input": [ { "type": "text", "text": "..." }, { "type": "localImage", "path": "..." } ]
+    "input": [ { "type": "text", "text": "...", "text_elements": [] }, { "type": "localImage", "path": "..." } ]
   }
   ```
 
