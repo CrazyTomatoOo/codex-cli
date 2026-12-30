@@ -107,7 +107,7 @@
   ```
 
   - `input` 包含非空文本及当前 Chip 附件栏全部图片。发送成功确认后清空 Editor 文本与 Chip 附件栏。
-- **排队动作（动作名 `queue-input`）**：默认候选键 `Alt+Enter`（最终键位在快捷键总表统一分配）。把文本与附件封装成队列项存入客户端本地待发队列；收到 `turn/completed` 后自动将队首 1 条作为普通新 `turn/start` 发送（一次发一条，让用户看到每条执行结果）。
+- **排队动作（动作名 `queue-input`）**：默认候选键 `Alt+Enter`（最终键位在快捷键总表统一分配）。把文本与附件封装成队列项存入客户端本地待发队列；收到 `turn/completed` 且 `turn.status === "completed"` 时自动将队首 1 条作为普通新 `turn/start` 发送（一次发一条，让用户看到每条执行结果）；若 Turn 以 `interrupted` 或 `failed` 结束，队列自动转**暂停态**不自动续发（详见 [`lifecycle-and-resume.md`](./lifecycle-and-resume.md) 第 5 节）。
   - 队列非空时在 Editor 上方（附件 Chip 栏附近）显示 1 行精简待发条：`⏳ N 条待发：<首条前 30 字>… [取消首条] [清空]`，支持点击或命令取消；不占用多行高度。
 - **Steer 错误兜底（零丢字原则）**：`turn/steer` 返回 `-32600` 时：
   - `no active turn to steer`（刚好无活跃 Turn）：若确认当前无活跃 Turn 则自动将该草稿转为普通 `turn/start` 发出（若 Turn 正处于切换尾期则先入本地待发队列自动续发）。

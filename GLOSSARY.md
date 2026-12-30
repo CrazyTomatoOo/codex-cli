@@ -33,6 +33,9 @@ _Avoid_: 插话、Steer
 **挂起请求（Pending Server Request）**:
 服务端发起、仍在等待用户作答的审批、提问或 elicitation 请求；被回答、取消或 Turn 收尾时统一移除。
 
+**只读会话视图（Read-only Session View）**:
+不持有会话写锁、仅通过历史分页接口浏览会话内容而不发送新输入的查看状态。
+
 **信息密度档位（Density Preset）**:
 用户为时间线中结构化 **Item** 选择的默认详略程度，分为紧凑、标准、详细三档。
 
