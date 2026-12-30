@@ -57,6 +57,8 @@ export type StreamItem =
       readonly text: string;
       /** Echoed `clientUserMessageId` for optimistic steer cards. */
       readonly clientId?: string;
+      /** `localImage` paths from the message content (user-pasted images). */
+      readonly images?: readonly string[];
     }
   | { readonly kind: "agent-message"; readonly id: string; readonly text: string }
   | {
