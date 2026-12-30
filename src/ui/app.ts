@@ -1304,7 +1304,12 @@ class TuiApp implements App {
   /** `/expand-all` and `/collapse-all`: every mounted normal card in one pin state. */
   private pinAllCards(state: "pinned-open" | "pinned-closed"): void {
     const cards = this.mountedCards();
-    for (const card of cards) card.setPin(state);
+    for (const card of cards) {
+      card.setPin(state);
+      // A diff card's per-file section pins are keyed `${itemId}::${path}`; leaving them alone
+      // would show a pinned-open card whose sections stay pinned closed (C3).
+      if (card instanceof FileChangeCard) card.setAllSectionPins(state);
+    }
     this.invalidateTimeline();
     this.flash(`已${state === "pinned-open" ? "展开" : "收起"} ${String(cards.length)} 张卡片`);
   }
@@ -3847,6 +3852,13 @@ class TuiApp implements App {
     // scrolls — otherwise there would be no mounted card to reveal (`search-and-export.md` §1.2).
     this.ensureTurnMounted(hit.turnId);
     this.pins.set(hit.itemId, "pinned-open");
+    // A diff card can show the hit inside a per-file section that the reader pinned closed;
+    // pinning only the card would scroll to a card whose matching text is still hidden.
+    const card = this.findMountedCard(hit.itemId);
+    const term = this.lastFullSearch?.term ?? "";
+    if (card instanceof FileChangeCard) {
+      for (const displayPath of card.sectionsMatching(term)) card.setSectionPin(displayPath, "pinned-open");
+    }
     this.invalidateTimeline();
     this.revealItem(hit.itemId);
     this.showSearchResult();
