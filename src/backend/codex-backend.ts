@@ -1,0 +1,353 @@
+import type { Readable } from "node:stream";
+
+import { type Clock } from "../clock.js";
+import { RpcClient, RpcError, type InitializeResult, type ServerNotification } from "../protocol/rpc-client.js";
+import { asArray, asRecord, asString, childRecord } from "../protocol/parse.js";
+import type { v2 } from "../protocol/generated/index.js";
+import type {
+  BackendClient,
+  BackendEvent,
+  BackendEventListener,
+  StreamItem,
+  ThreadStartInfo,
+  TurnTerminalStatus,
+} from "./backend.js";
+import type { SupervisorExit } from "./process-supervisor.js";
+
+/**
+ * Real backend: a supervised `codex app-server` child plus the RPC client, mapped onto the
+ * small domain vocabulary the UI understands (`ThreadStartInfo`, `BackendEvent`, …).
+ *
+ * Transport injection is the test seam: `AppServerSupervisor` satisfies `BackendTransport`
+ * structurally, while tests drive a scripted in-memory transport through the same
+ * `RpcClient`/framing code.
+ */
+
+export interface BackendTransport {
+  readonly logPath: string;
+  readonly stdout: Readable;
+  write(line: string): void;
+  stop(): Promise<unknown>;
+  onExit(listener: (exit: SupervisorExit) => void): () => void;
+  logLine(text: string): void;
+  stderrTail(): string;
+}
+
+export interface CodexBackendOptions {
+  transport: BackendTransport;
+  /** Working directory for the Thread (the TUI's process cwd). */
+  cwd: string;
+  clientInfo: { name: string; version: string; title?: string | null };
+  clock?: Clock;
+  handshakeTimeoutMs?: number;
+  /** Non-JSON stdout lines tolerated before the handshake completes (spec: >20 fails). */
+  maxNonJsonLinesBeforeHandshake?: number;
+}
+
+export class CodexBackend implements BackendClient {
+  private readonly rpc: RpcClient;
+  private readonly transport: BackendTransport;
+  private readonly cwd: string;
+  private readonly listeners = new Set<BackendEventListener>();
+  private readonly maxNonJsonBeforeHandshake: number;
+  private initializeResultValue: InitializeResult | undefined;
+  private threadId: string | undefined;
+  private handshakeComplete = false;
+  private shutdownPromise: Promise<void> | undefined;
+
+  private constructor(options: CodexBackendOptions, rpc: RpcClient) {
+    this.rpc = rpc;
+    this.transport = options.transport;
+    this.cwd = options.cwd;
+    this.maxNonJsonBeforeHandshake = options.maxNonJsonLinesBeforeHandshake ?? 20;
+  }
+
+  /**
+   * Starts the protocol side: `initialize` → response → `initialized`. The Thread itself is
+   * opened separately by `startThread()` so the CLI can report a startup failure before the
+   * alt screen is entered.
+   */
+  static async open(options: CodexBackendOptions): Promise<CodexBackend> {
+    let backend: CodexBackend | undefined;
+    const rpc = new RpcClient({
+      write: (line) => options.transport.write(line),
+      clientInfo: {
+        name: options.clientInfo.name,
+        version: options.clientInfo.version,
+        title: options.clientInfo.title ?? null,
+      },
+      ...(options.clock === undefined ? {} : { clock: options.clock }),
+      ...(options.handshakeTimeoutMs === undefined ? {} : { handshakeTimeoutMs: options.handshakeTimeoutMs }),
+      onInvalidLine: (line, error, count) => backend?.handleInvalidLine(line, error, count),
+      onProtocolViolation: (message) => options.transport.logLine(`# protocol violation: ${message}`),
+    });
+
+    backend = new CodexBackend(options, rpc);
+    backend.attach();
+
+    try {
+      backend.initializeResultValue = await rpc.handshake();
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      const tail = options.transport.stderrTail().trim();
+      try {
+        await options.transport.stop();
+      } catch {
+        // Startup is failing anyway; do not mask the original error.
+      }
+      throw new Error(`codex app-server 启动失败：${detail}${tail ? `\n--- stderr ---\n${tail}` : ""}`);
+    }
+
+    backend.handshakeComplete = true;
+    return backend;
+  }
+
+  /** What `initialize` answered: `userAgent`, the server's `codexHome`, platform fields. */
+  get initializeResult(): InitializeResult | undefined {
+    return this.initializeResultValue;
+  }
+
+  /** Path of the backend's stderr log (for the future `/logs` command). */
+  get logPath(): string | undefined {
+    return this.transport.logPath;
+  }
+
+  onEvent(listener: BackendEventListener): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  async startThread(): Promise<ThreadStartInfo> {
+    const params: v2.ThreadStartParams = {
+      cwd: this.cwd,
+      config: { "tools.update_plan.enabled": true },
+      historyMode: "paginated",
+      ephemeral: false,
+    };
+    const response = await this.rpc.request("thread/start", params);
+    const info = parseThreadStartResponse(response, this.cwd);
+    this.threadId = info.threadId;
+    return info;
+  }
+
+  async startTurn(input: { text: string }): Promise<{ turnId: string }> {
+    if (this.threadId === undefined) {
+      throw new Error("cannot start a turn: no thread has been started yet");
+    }
+    const params: v2.TurnStartParams = {
+      threadId: this.threadId,
+      input: [{ type: "text", text: input.text, text_elements: [] }],
+    };
+    const response = await this.rpc.request("turn/start", params);
+    const turnId = asString(childRecord(response, "turn")?.id);
+    if (turnId === undefined) {
+      throw new Error("turn/start response has no turn.id");
+    }
+    return { turnId };
+  }
+
+  async interruptTurn(turnId: string): Promise<void> {
+    if (this.threadId === undefined) return;
+    try {
+      await this.rpc.request("turn/interrupt", { threadId: this.threadId, turnId });
+    } catch (error) {
+      // Interrupting a finished or already-interrupted turn is a no-op, not a failure.
+      if (error instanceof RpcError && error.code === -32600 && /no active turn/i.test(error.message)) return;
+      throw error;
+    }
+  }
+
+  request<T = unknown>(method: string, params?: unknown): Promise<T> {
+    return this.rpc.request<T>(method, params);
+  }
+
+  async shutdown(): Promise<void> {
+    if (this.shutdownPromise) return this.shutdownPromise;
+    this.rpc.close(new Error("codex app-server shutting down"));
+    this.shutdownPromise = (async () => {
+      try {
+        await this.transport.stop();
+      } catch {
+        // Shutdown must never throw: the terminal is already restored by the time we get here.
+      }
+    })();
+    return this.shutdownPromise;
+  }
+
+  // ── internals ──────────────────────────────────────────────────────────────
+
+  private attach(): void {
+    this.transport.stdout.setEncoding("utf8");
+    this.transport.stdout.on("data", (chunk: string) => this.rpc.handleChunk(chunk));
+
+    this.rpc.onNotification((notification) => this.handleNotification(notification));
+
+    this.transport.onExit((exit) => {
+      this.emit({ type: "backend-exited", expected: exit.expected, code: exit.code, signal: exit.signal });
+      this.rpc.close(new Error(`codex app-server exited (code=${String(exit.code)} signal=${String(exit.signal)})`));
+    });
+  }
+
+  /**
+   * Non-JSON stdout is noise, not a protocol error: the server sends no reply for one and
+   * only complains on stderr. Before the handshake it is treated as a stuck/broken child.
+   */
+  private handleInvalidLine(line: string, error: string, count: number): void {
+    this.transport.logLine(`# [stdout non-JSON #${count}] ${line} (${error})`);
+    if (!this.handshakeComplete && count > this.maxNonJsonBeforeHandshake) {
+      this.rpc.close(
+        new Error(`app-server wrote ${count} non-JSON stdout lines before the handshake completed`),
+      );
+    }
+  }
+
+  private handleNotification(notification: ServerNotification): void {
+    const params = asRecord(notification.params) ?? {};
+    const threadId = asString(params.threadId) ?? this.threadId ?? "";
+
+    switch (notification.method) {
+      case "thread/status/changed": {
+        const status = asString(childRecord(params, "status")?.type);
+        if (status !== undefined) this.emit({ type: "thread-status", status });
+        return;
+      }
+      case "turn/started": {
+        const turnId = asString(childRecord(params, "turn")?.id);
+        if (turnId !== undefined) this.emit({ type: "turn-started", threadId, turnId });
+        return;
+      }
+      case "turn/completed": {
+        const turn = childRecord(params, "turn");
+        const turnId = asString(turn?.id);
+        const status = asString(turn?.status);
+        if (turnId === undefined || !isTerminalTurnStatus(status)) return;
+        const errorMessage = asString(childRecord(turn, "error")?.message);
+        this.emit({
+          type: "turn-completed",
+          threadId,
+          turnId,
+          status,
+          ...(errorMessage === undefined ? {} : { errorMessage }),
+        });
+        return;
+      }
+      case "item/started":
+      case "item/completed": {
+        const item = mapItem(params.item);
+        const turnId = asString(params.turnId);
+        if (item === undefined || turnId === undefined) return;
+        this.emit({ type: notification.method === "item/started" ? "item-started" : "item-completed", threadId, turnId, item });
+        return;
+      }
+      case "item/agentMessage/delta": {
+        const itemId = asString(params.itemId);
+        const delta = asString(params.delta);
+        const turnId = asString(params.turnId);
+        if (itemId === undefined || delta === undefined || turnId === undefined) return;
+        this.emit({ type: "agent-message-delta", threadId, turnId, itemId, delta });
+        return;
+      }
+      case "warning": {
+        const message = asString(params.message);
+        if (message !== undefined) this.emit({ type: "warning", message });
+        return;
+      }
+      case "error": {
+        const message = asString(childRecord(params, "error")?.message);
+        if (message === undefined) return;
+        this.emit({ type: "error", message, willRetry: params.willRetry === true });
+        return;
+      }
+      default:
+        // Unknown and not-yet-rendered notifications (plan, token usage, reasoning, …) are
+        // ignored on purpose; later tickets subscribe to them.
+        return;
+    }
+  }
+
+  private emit(event: BackendEvent): void {
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(event);
+      } catch {
+        // A UI listener throwing must not break the protocol loop.
+      }
+    }
+  }
+}
+
+/** Maps a protocol item onto the slice of it this UI version renders. */
+export function mapItem(rawItem: unknown): StreamItem | undefined {
+  const item = asRecord(rawItem);
+  const id = asString(item?.id);
+  if (item === undefined || id === undefined) return undefined;
+
+  switch (item.type) {
+    case "userMessage": {
+      const parts = asArray(item.content) ?? [];
+      const text = parts.map((part) => asString(asRecord(part)?.text) ?? "").join("");
+      return { kind: "user-message", id, text };
+    }
+    case "agentMessage":
+      return { kind: "agent-message", id, text: asString(item.text) ?? "" };
+    default:
+      return { kind: "other", id, itemType: asString(item.type) ?? "unknown" };
+  }
+}
+
+/** Parses a `thread/start` response leniently, backfilling the effective configuration. */
+export function parseThreadStartResponse(response: unknown, fallbackCwd: string): ThreadStartInfo {
+  const record = asRecord(response) ?? {};
+  const thread = asRecord(record.thread) ?? {};
+  const threadId = asString(thread.id);
+  if (threadId === undefined) {
+    throw new Error("thread/start response has no thread.id");
+  }
+
+  return {
+    threadId,
+    cwd: asString(record.cwd) ?? asString(thread.cwd) ?? fallbackCwd,
+    model: asString(record.model) ?? asString(thread.model) ?? null,
+    reasoningEffort: asString(record.reasoningEffort) ?? asString(thread.reasoningEffort) ?? null,
+    approvalPolicy: formatApprovalPolicy(record.approvalPolicy),
+    sandbox: formatSandboxPolicy(record.sandbox),
+    historyMode: asString(thread.historyMode) ?? asString(record.historyMode) ?? null,
+  };
+}
+
+/** `AskForApproval` may be a string enum or the experimental `{granular: …}` object. */
+export function formatApprovalPolicy(value: unknown): string | null {
+  const plain = asString(value);
+  if (plain !== undefined) return plain;
+  if (asRecord(value)?.granular !== undefined) return "granular";
+  return null;
+}
+
+/** `SandboxPolicy` is an object on the wire, never the CLI's short string. */
+export function formatSandboxPolicy(value: unknown): string | null {
+  const plain = asString(value);
+  if (plain !== undefined) return plain;
+
+  const policy = asRecord(value);
+  const type = asString(policy?.type);
+  if (type === undefined) return null;
+  const network = policy?.networkAccess;
+  const withNetwork = network === true || network === "enabled";
+
+  switch (type) {
+    case "dangerFullAccess":
+      return "danger-full-access";
+    case "readOnly":
+      return withNetwork ? "read-only+net" : "read-only";
+    case "workspaceWrite":
+      return withNetwork ? "workspace-write+net" : "workspace-write";
+    case "externalSandbox":
+      return "external";
+    default:
+      return type;
+  }
+}
+
+function isTerminalTurnStatus(status: string | undefined): status is TurnTerminalStatus {
+  return status === "completed" || status === "interrupted" || status === "failed";
+}

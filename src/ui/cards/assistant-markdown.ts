@@ -1,0 +1,60 @@
+import type { Component } from "@earendil-works/pi-tui";
+
+/** The slice of pi-tui's `Markdown` this card drives. */
+export interface MarkdownSink {
+  setText(text: string): void;
+  invalidate(): void;
+  render(width: number): readonly string[];
+}
+
+export interface AssistantMarkdownCardOptions {
+  markdown: MarkdownSink;
+  requestRender: () => void;
+}
+
+/**
+ * Streaming assistant body.
+ *
+ * Invariant (§4.2): a streaming `Markdown` component is updated with `setText()` +
+ * `requestRender()` only — never `invalidate()`, which discards the component's render cache
+ * and re-runs code highlighting on every token. The theme's highlighting work is cached per
+ * code block, so this path is what keeps a long answer from re-lexing itself.
+ */
+export class AssistantMarkdownCard implements Component {
+  private readonly markdown: MarkdownSink;
+  private readonly requestRender: () => void;
+  private current = "";
+
+  constructor(options: AssistantMarkdownCardOptions) {
+    this.markdown = options.markdown;
+    this.requestRender = options.requestRender;
+  }
+
+  /** pi-tui's Component contract; a theme change is the only thing that should call this. */
+  invalidate(): void {
+    this.markdown.invalidate();
+  }
+
+  get text(): string {
+    return this.current;
+  }
+
+  /** Appends one streamed delta. */
+  append(delta: string): void {
+    if (delta.length === 0) return;
+    this.current += delta;
+    this.markdown.setText(this.current);
+    this.requestRender();
+  }
+
+  /** Replaces the body with the authoritative payload from `item/completed`. */
+  setText(text: string): void {
+    this.current = text;
+    this.markdown.setText(text);
+    this.requestRender();
+  }
+
+  render(width: number): readonly string[] {
+    return this.markdown.render(width);
+  }
+}
