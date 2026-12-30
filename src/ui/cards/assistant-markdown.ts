@@ -1,6 +1,8 @@
-import { truncateToWidth, type Component } from "@earendil-works/pi-tui";
+import { truncateToWidth, type Component, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 
 import { dim } from "../../render/styles.js";
+import type { MermaidCard } from "./mermaid.js";
+import { MermaidMarkdownBody, type MermaidMarkdownOptions } from "./mermaid-markdown.js";
 
 /** The slice of pi-tui's `Markdown` this card drives. */
 export interface MarkdownSink {
@@ -12,6 +14,11 @@ export interface MarkdownSink {
 export interface AssistantMarkdownCardOptions {
   markdown: MarkdownSink;
   requestRender: () => void;
+  /**
+   * When set, ` ```mermaid ` fenced blocks are promoted to `MermaidCard`s and rendered
+   * between the prose slices. Omitted keeps the plain single-Markdown path untouched.
+   */
+  mermaid?: Omit<MermaidMarkdownOptions, "markdown">;
 }
 
 /**
@@ -25,17 +32,28 @@ export interface AssistantMarkdownCardOptions {
 export class AssistantMarkdownCard implements Component {
   private readonly markdown: MarkdownSink;
   private readonly requestRender: () => void;
+  private readonly body: MermaidMarkdownBody | undefined;
   private current = "";
   private interrupted = false;
 
   constructor(options: AssistantMarkdownCardOptions) {
     this.markdown = options.markdown;
     this.requestRender = options.requestRender;
+    this.body =
+      options.mermaid === undefined
+        ? undefined
+        : new MermaidMarkdownBody({ ...options.mermaid, markdown: options.markdown });
   }
 
   /** pi-tui's Component contract; a theme change is the only thing that should call this. */
   invalidate(): void {
-    this.markdown.invalidate();
+    if (this.body !== undefined) this.body.invalidate();
+    else this.markdown.invalidate();
+  }
+
+  /** The Mermaid cards this message owns (empty when the mermaid option is not wired). */
+  mermaidCards(): readonly MermaidCard[] {
+    return this.body?.mermaidCards() ?? [];
   }
 
   get text(): string {
@@ -46,15 +64,20 @@ export class AssistantMarkdownCard implements Component {
   append(delta: string): void {
     if (delta.length === 0) return;
     this.current += delta;
-    this.markdown.setText(this.current);
+    this.syncBody();
     this.requestRender();
   }
 
   /** Replaces the body with the authoritative payload from `item/completed`. */
   setText(text: string): void {
     this.current = text;
-    this.markdown.setText(text);
+    this.syncBody();
     this.requestRender();
+  }
+
+  private syncBody(): void {
+    if (this.body !== undefined) this.body.setText(this.current);
+    else this.markdown.setText(this.current);
   }
 
   /** Freezes an unfinished card as interrupted (`turn/completed` status `interrupted`). */
@@ -64,8 +87,13 @@ export class AssistantMarkdownCard implements Component {
     this.requestRender();
   }
 
+  /** Click routing for the Mermaid cards composed into this message. */
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    return this.body?.handleMouse(event);
+  }
+
   render(width: number): readonly string[] {
-    const lines = this.markdown.render(width);
+    const lines = this.body === undefined ? this.markdown.render(width) : this.body.render(width);
     if (!this.interrupted) return lines;
     return [...lines, truncateToWidth(dim("（已中断）"), width, "", true)];
   }
