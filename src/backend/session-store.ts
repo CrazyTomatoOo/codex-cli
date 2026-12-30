@@ -359,7 +359,7 @@ export class SessionStore {
     }
     return this.replaceItem(turnId, {
       ...existing,
-      changes: parseChanges(changes),
+      changes: parseFileChanges(changes),
       revision: existing.revision + 1,
     });
   }
@@ -550,7 +550,7 @@ function pad(value: string, length: number): string[] {
   return Array.from({ length: Math.max(0, length) }, () => value);
 }
 
-function parseChanges(changes: readonly unknown[]): FileUpdate[] {
+export function parseFileChanges(changes: readonly unknown[]): FileUpdate[] {
   return changes.flatMap((change) => {
     const patch = asRecord(change);
     const path = asString(patch?.path);
@@ -690,7 +690,7 @@ function parseItem(raw: unknown): SessionItem | undefined {
       return {
         ...base,
         kind: "fileChange",
-        changes: parseChanges(asArray(record.changes) ?? []),
+        changes: parseFileChanges(asArray(record.changes) ?? []),
         status: normalizeCommandStatus(asString(record.status)),
       };
     case "mcpToolCall":

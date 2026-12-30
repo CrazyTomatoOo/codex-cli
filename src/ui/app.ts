@@ -27,7 +27,7 @@ import type {
 import { HistoryPager, type RestoreOutcome } from "../backend/history-pager.js";
 import { InputQueue, type QueuedInput } from "../backend/input-queue.js";
 import { isExpectedTurnMismatchError, isNoActiveTurnError, isNotSteerableError } from "../backend/request-errors.js";
-import { SessionStore, type SessionNotice } from "../backend/session-store.js";
+import { parseFileChanges, SessionStore, type SessionNotice } from "../backend/session-store.js";
 import { TurnTracker } from "../backend/turn-tracker.js";
 import { buildUserInput } from "../backend/user-input.js";
 import { type Clock, systemClock, type TimerId } from "../clock.js";
@@ -50,6 +50,7 @@ import { type Palette, dim } from "../render/styles.js";
 import { createCardContext, type CardContext, type FullViewDocument } from "./cards/base-card.js";
 import { CommandCard } from "./cards/command.js";
 import { AssistantMarkdownCard } from "./cards/assistant-markdown.js";
+import { FileChangeCard } from "./cards/file-change.js";
 import { McpCard } from "./cards/mcp.js";
 import { NoticeCard } from "./cards/notice-line.js";
 import { TurnErrorCard } from "./cards/turn-error.js";
@@ -146,6 +147,8 @@ class TuiApp implements App {
   private readonly mcpCards = new Map<string, McpCard>();
   private readonly webSearchCards = new Map<string, WebSearchCard>();
   private readonly planTextCards = new Map<string, PlanTextCard>();
+  private readonly fileChangeCards = new Map<string, FileChangeCard>();
+  private readonly fileChangeTurns = new Map<string, string>();
   private ratePoller: RateLimitPoller;
   private density: DensityPreset;
   private cardStyle: CardStyle;
@@ -502,10 +505,12 @@ class TuiApp implements App {
         return;
       case "item-started":
         this.projectLiveItem(event, "item/started");
+        if (event.item.kind === "file-change") this.fileChangeTurns.set(event.item.id, event.turnId);
         this.handleItemStarted(event.item);
         return;
       case "item-completed":
         this.projectLiveItem(event, "item/completed");
+        if (event.item.kind === "file-change") this.fileChangeTurns.set(event.item.id, event.turnId);
         this.handleItemCompleted(event.item);
         return;
       case "agent-message-delta":
@@ -582,6 +587,12 @@ class TuiApp implements App {
           itemId: event.itemId,
           changes: event.changes,
         });
+        this.fileChangeCards.get(event.itemId)?.setChanges(parseFileChanges(event.changes));
+        return;
+      case "turn-diff-updated":
+        for (const [itemId, turnId] of this.fileChangeTurns) {
+          if (turnId === event.turnId) this.fileChangeCards.get(itemId)?.applyTurnDiff(event.diff);
+        }
         return;
       case "plan-updated":
         this.applyToSession("turn/plan/updated", {
@@ -693,6 +704,9 @@ class TuiApp implements App {
       case "plan-text":
         this.ensurePlanTextCard(item).setText(item.text);
         return;
+      case "file-change":
+        this.ensureFileChangeCard(item).update({ changes: item.changes, status: item.status });
+        return;
       case "other":
         return;
     }
@@ -744,6 +758,16 @@ class TuiApp implements App {
       case "plan-text":
         this.ensurePlanTextCard(item).setText(item.text);
         return;
+      case "file-change": {
+        const card = this.ensureFileChangeCard(item);
+        // The completed payload is authoritative only when it actually repeats the changes;
+        // a streamed `patchUpdated` may already hold the final patch.
+        card.update({
+          status: item.status,
+          ...(item.changes.length === 0 ? {} : { changes: item.changes }),
+        });
+        return;
+      }
       case "other":
         return;
     }
@@ -820,6 +844,21 @@ class TuiApp implements App {
     if (existing !== undefined) return existing;
     const card = new PlanTextCard({ id: item.id, context: this.cardContext, text: item.text });
     this.planTextCards.set(item.id, card);
+    this.structuredCards.set(item.id, card);
+    this.appendToTimeline(card);
+    return card;
+  }
+
+  private ensureFileChangeCard(item: Extract<StreamItem, { kind: "file-change" }>): FileChangeCard {
+    const existing = this.fileChangeCards.get(item.id);
+    if (existing !== undefined) return existing;
+    const card = new FileChangeCard({
+      id: item.id,
+      context: this.cardContext,
+      changes: item.changes,
+      status: item.status,
+    });
+    this.fileChangeCards.set(item.id, card);
     this.structuredCards.set(item.id, card);
     this.appendToTimeline(card);
     return card;
@@ -1338,6 +1377,8 @@ class TuiApp implements App {
     this.mcpCards.clear();
     this.webSearchCards.clear();
     this.planTextCards.clear();
+    this.fileChangeCards.clear();
+    this.fileChangeTurns.clear();
     this.activePlanCard = undefined;
     this.activePlanTurnId = null;
     this.historyTimeline = undefined;
@@ -1608,6 +1649,8 @@ class TuiApp implements App {
     this.fullViewInstance = undefined;
     this.historyTimeline?.dispose();
     for (const card of this.commandCards.values()) void card.dispose();
+    this.fileChangeCards.clear();
+    this.fileChangeTurns.clear();
 
     // 1. Restore the terminal *first*: the alt screen, cursor and mouse modes are the
     //    user's terminal, and a wedged backend must never keep it hostage.

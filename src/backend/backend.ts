@@ -101,6 +101,18 @@ export type StreamItem =
       readonly raw: Readonly<Record<string, unknown>>;
     }
   | {
+      readonly kind: "file-change";
+      readonly id: string;
+      readonly changes: readonly {
+        readonly path: string;
+        readonly kind: "add" | "delete" | "update";
+        readonly movePath: string | null;
+        readonly diff: string;
+      }[];
+      readonly status: "inProgress" | "completed" | "failed" | "declined";
+      readonly raw: Readonly<Record<string, unknown>>;
+    }
+  | {
       readonly kind: "other";
       readonly id: string;
       readonly itemType: string;
@@ -172,6 +184,13 @@ export type BackendEvent =
       readonly turnId: string;
       readonly itemId: string;
       readonly changes: readonly unknown[];
+    }
+  | {
+      readonly type: "turn-diff-updated";
+      readonly threadId: string;
+      readonly turnId: string;
+      /** Aggregated unified diff for the whole turn (`turn/diff/updated`). */
+      readonly diff: string;
     }
   | {
       readonly type: "plan-updated";
