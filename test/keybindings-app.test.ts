@@ -59,6 +59,16 @@ async function command(harness: Harness, text: string): Promise<void> {
   await settle(harness);
 }
 
+/** Polls the frame until `needle` appears; async actions (clipboard export) need this. */
+async function waitForText(harness: Harness, needle: string, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!screenText(harness.app).includes(needle)) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${needle}`);
+    harness.app.renderNow();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 async function quit(harness: Harness): Promise<void> {
   await command(harness, "/quit");
   await harness.exit;
@@ -247,7 +257,7 @@ describe("declared actions are dispatched when bound (D7)", () => {
     assert.match(screenText(harness.app), /没有已收拢的历史/, "codex.expand-collapsed-history runs");
 
     harness.terminal.feed("\x1bc"); // alt+c
-    await settle(harness);
+    await waitForText(harness, "已复制会话 Markdown");
     assert.match(screenText(harness.app), /已复制会话 Markdown/, "codex.export-clipboard exports to the clipboard");
 
     // Last: `/reload-keys` re-reads tui.toml, so the in-memory startup bindings are replaced
