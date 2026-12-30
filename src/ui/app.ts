@@ -9,12 +9,15 @@ import {
   matchesKey,
   type Component,
   type EditorTheme,
+  type OverlayHandle,
   type SelectListTheme,
   type Terminal,
   type TuiInputListener,
 } from "@earendil-works/pi-tui";
 
 import type { BackendClient, BackendEvent, StreamItem, ThreadStartInfo } from "../backend/backend.js";
+import { HistoryPager, type RestoreOutcome } from "../backend/history-pager.js";
+import { SessionStore } from "../backend/session-store.js";
 import { type Clock, systemClock, type TimerId } from "../clock.js";
 import { createMarkdownTheme } from "../render/markdown-theme.js";
 import { type Palette, defaultPalette, dim } from "../render/styles.js";
@@ -22,6 +25,10 @@ import { AssistantMarkdownCard } from "./cards/assistant-markdown.js";
 import { NoticeCard } from "./cards/notice-line.js";
 import { UserMessageCard } from "./cards/user-message.js";
 import { Footer, type DensityPreset, type FooterActivity } from "./footer.js";
+import { HistoryTimeline } from "./history-timeline.js";
+import { ConflictDialog, type ConflictChoice, type ConflictVariant } from "./overlays/conflict-dialog.js";
+import { SessionPicker } from "./overlays/session-picker.js";
+import { ReadOnlyBanner } from "./read-only-banner.js";
 import { findSlashCommand, isQuitCommand, parseSlashCommand } from "./slash-commands.js";
 
 /**
@@ -93,8 +100,17 @@ class TuiApp implements App {
   private resolveExit: (exit: AppExit) => void = () => {};
 
   private unsubscribeBackend: (() => void) | undefined;
+  private readonly session: SessionStore;
+  private readonly pager: HistoryPager;
+  private readonly readOnlyBanner: ReadOnlyBanner;
   private readonly userItems = new Set<string>();
   private readonly agentCards = new Map<string, AssistantMarkdownCard>();
+  private currentThread: ThreadStartInfo;
+  private historyTimeline: HistoryTimeline | undefined;
+  private readOnly = false;
+  private pickerOverlay: OverlayHandle | undefined;
+  private conflictOverlay: OverlayHandle | undefined;
+  private switchingSession = false;
   private activeTurnId: string | null = null;
   private lastCtrlCAt: number | undefined;
   private spinnerTimer: TimerId | undefined;
@@ -110,6 +126,10 @@ class TuiApp implements App {
     this.doubleCtrlWindowMs = options.doubleCtrlCWindowMs ?? 2_000;
 
     const info = options.threadInfo;
+    this.currentThread = info;
+    this.session = new SessionStore({ threadId: info.threadId, historyMode: info.historyMode });
+    this.pager = new HistoryPager({ port: options.backend, store: this.session });
+    this.readOnlyBanner = new ReadOnlyBanner();
 
     this.tui = new TuiAltScreen(options.terminal, false, undefined, {
       mouse: true,
@@ -145,6 +165,7 @@ class TuiApp implements App {
     const root = new VStack(
       [
         { component: this.scroll, basis: "auto", grow: 1 },
+        { component: this.readOnlyBanner, basis: "auto", shrink: 0 },
         { component: new Spacer(1), basis: "auto", shrink: 0 },
         { component: this.editor, basis: "auto", shrink: 0 },
         { component: this.footer, basis: "auto", shrink: 0 },
@@ -198,6 +219,13 @@ class TuiApp implements App {
     }
     // Any other key breaks the "two consecutive presses" reading of the exit gesture.
     this.lastCtrlCAt = undefined;
+    // Scrolling is handled by pi-tui's viewport listener; check after the event dispatch so
+    // an upward wheel/page key can prefetch older history at the new scroll position.
+    if (this.historyTimeline !== undefined) {
+      queueMicrotask(() => {
+        if (!this.shuttingDown) this.historyTimeline?.maybePrefetch(this.scroll.scrollTop);
+      });
+    }
     return undefined;
   };
 
@@ -241,6 +269,11 @@ class TuiApp implements App {
       return;
     }
 
+    if (this.readOnly) {
+      this.flash("只读模式不可发送消息（可输入 /resume 切换或 /fork 分叉）");
+      return;
+    }
+
     if (this.activeTurnId !== null) {
       this.flash("当前 Turn 运行中，请稍候（排队输入由后续票据提供）");
       return;
@@ -258,8 +291,20 @@ class TuiApp implements App {
       this.flash(`未知命令：/${parsed.name}`);
       return;
     }
-    if (isQuitCommand(spec.name) && parsed.args.length === 0) {
-      this.requestShutdown(0, "slash-quit");
+    if (isQuitCommand(spec.name)) {
+      if (parsed.args.length === 0) this.requestShutdown(0, "slash-quit");
+      return;
+    }
+    if (spec.name === "new") {
+      void this.startNewSession();
+      return;
+    }
+    if (spec.name === "resume") {
+      this.handleResumeCommand(parsed.args);
+      return;
+    }
+    if (spec.name === "fork") {
+      void this.forkCurrentSession();
     }
   }
 
@@ -270,18 +315,43 @@ class TuiApp implements App {
 
     switch (event.type) {
       case "turn-started":
+        this.session.applyNotification("turn/started", {
+          threadId: event.threadId,
+          turn: { id: event.turnId, status: "inProgress", items: [], error: null, startedAt: null, completedAt: null },
+        });
         this.noteTurnStarted(event.turnId);
         return;
       case "turn-completed":
+        this.session.applyNotification("turn/completed", {
+          threadId: event.threadId,
+          turn: {
+            id: event.turnId,
+            status: event.status,
+            items: [],
+            error: event.errorMessage === undefined ? null : { message: event.errorMessage },
+            startedAt: null,
+            completedAt: null,
+          },
+        });
         this.handleTurnCompleted(event);
         return;
       case "item-started":
+        this.projectLiveItem(event, "item/started");
         this.handleItemStarted(event.item);
         return;
       case "item-completed":
+        this.projectLiveItem(event, "item/completed");
         this.handleItemCompleted(event.item);
         return;
       case "agent-message-delta":
+        if (this.session.getTurn(event.turnId) !== undefined) {
+          this.session.applyNotification("item/agentMessage/delta", {
+            threadId: event.threadId,
+            turnId: event.turnId,
+            itemId: event.itemId,
+            delta: event.delta,
+          });
+        }
         this.handleDelta(event.itemId, event.delta);
         return;
       case "warning":
@@ -417,6 +487,280 @@ class TuiApp implements App {
     this.startSpinner();
   }
 
+  /** Projects the typed slice of an item event into the session store (full fidelity is #18's). */
+  private projectLiveItem(
+    event: Extract<BackendEvent, { type: "item-started" | "item-completed" }>,
+    method: "item/started" | "item/completed",
+  ): void {
+    if (this.session.getTurn(event.turnId) === undefined) return;
+    const item = event.item;
+    const raw =
+      item.kind === "user-message"
+        ? { type: "userMessage", id: item.id, clientId: null, content: [{ type: "text", text: item.text, text_elements: [] }] }
+        : item.kind === "agent-message"
+          ? { type: "agentMessage", id: item.id, text: item.text }
+          : undefined;
+    if (raw === undefined) return;
+    this.session.applyNotification(method, { threadId: event.threadId, turnId: event.turnId, item: raw });
+  }
+
+  // ── sessions ──────────────────────────────────────────────────────────────
+
+  private guardSessionSwitch(): boolean {
+    if (this.activeTurnId === null) return true;
+    this.flash("请先等待当前 Turn 完成或中断后再切换会话");
+    return false;
+  }
+
+  private handleResumeCommand(args: readonly string[]): void {
+    if (!this.guardSessionSwitch()) return;
+    const threadId = args[0];
+    if (threadId === undefined) this.openSessionPicker();
+    else void this.restoreSession(threadId);
+  }
+
+  private openSessionPicker(): void {
+    if (this.pickerOverlay !== undefined || this.switchingSession) return;
+    const picker = new SessionPicker({
+      port: this.options.backend,
+      cwd: this.options.cwd,
+      homeDir: this.options.homeDir ?? process.env.HOME ?? "",
+      now: () => this.clock.now(),
+      getRows: () => Math.max(8, Math.floor(this.options.terminal.rows * 0.72)),
+      onSelect: (thread) => {
+        this.closePicker();
+        void this.restoreSession(thread.threadId);
+      },
+      onClose: () => this.closePicker(),
+      requestRender: () => this.requestRender(),
+      palette: this.palette,
+    });
+    this.pickerOverlay = this.tui.showOverlay(picker, {
+      width: "82%",
+      maxHeight: "72%",
+      anchor: "center",
+      margin: 1,
+    });
+    void picker.load().catch((error: unknown) => {
+      this.flash(`读取会话列表失败：${messageOf(error)}`);
+    });
+    this.requestRender();
+  }
+
+  private closePicker(): void {
+    const overlay = this.pickerOverlay;
+    this.pickerOverlay = undefined;
+    overlay?.hide();
+    this.requestRender();
+  }
+
+  private async restoreSession(
+    threadId: string,
+    options: { modelProvider?: string | null } = {},
+  ): Promise<void> {
+    if (this.switchingSession) return;
+    this.switchingSession = true;
+    try {
+      const outcome = await this.pager.restore(threadId, {
+        ...(options.modelProvider === undefined ? {} : { modelProvider: options.modelProvider }),
+        historyMode: this.currentThread.historyMode,
+      });
+      this.handleRestoreOutcome(outcome, threadId);
+    } finally {
+      this.switchingSession = false;
+    }
+  }
+
+  private handleRestoreOutcome(outcome: RestoreOutcome, threadId: string): void {
+    switch (outcome.kind) {
+      case "restored": {
+        const info = outcome.thread ?? { ...this.currentThread, threadId };
+        this.adoptThread(info, false);
+        this.resetTimeline();
+        this.mountHistory();
+        this.scroll.scrollToEnd();
+        return;
+      }
+      case "writer-conflict":
+        this.showConflictDialog("active-writer", threadId, outcome.message);
+        return;
+      case "provider-mismatch":
+        this.showConflictDialog("provider-mismatch", threadId, outcome.message);
+        return;
+      case "legacy-unsupported":
+        this.appendNotice(`⚠ ${outcome.message}`, this.palette.warn);
+        this.flash(outcome.message);
+        return;
+      case "error":
+        this.appendNotice(`✗ ${outcome.message}`, this.palette.error);
+        return;
+    }
+  }
+
+  private async startNewSession(): Promise<void> {
+    if (!this.guardSessionSwitch() || this.switchingSession) return;
+    this.switchingSession = true;
+    try {
+      const info = await this.options.backend.startThread();
+      this.session.reset();
+      this.adoptThread(info, false);
+      this.resetTimeline();
+      this.appendNotice("已新建会话", dim);
+      this.scroll.scrollToEnd();
+    } catch (error) {
+      this.appendNotice(`✗ 新建会话失败：${messageOf(error)}`, this.palette.error);
+    } finally {
+      this.switchingSession = false;
+    }
+  }
+
+  private async enterReadOnly(threadId: string): Promise<void> {
+    if (this.switchingSession) return;
+    this.switchingSession = true;
+    try {
+      const outcome = await this.pager.restore(threadId, {
+        readOnly: true,
+        historyMode: this.session.historyMode,
+      });
+      if (outcome.kind === "restored") {
+        this.adoptThread({ ...this.currentThread, threadId }, true);
+        this.resetTimeline();
+        this.mountHistory();
+        this.scroll.scrollToEnd();
+        return;
+      }
+      this.handleRestoreOutcome(outcome, threadId);
+    } finally {
+      this.switchingSession = false;
+    }
+  }
+
+  private async forkCurrentSession(): Promise<void> {
+    if (!this.guardSessionSwitch()) return;
+    await this.forkThreadAndEnter(this.currentThread.threadId);
+  }
+
+  private async forkThreadAndEnter(threadId: string): Promise<void> {
+    if (this.switchingSession) return;
+    this.switchingSession = true;
+    try {
+      const info = await this.options.backend.forkThread(threadId);
+      const outcome = await this.pager.restore(info.threadId, {
+        skipResume: true,
+        historyMode: info.historyMode,
+      });
+      if (outcome.kind === "restored") {
+        this.adoptThread(info, false);
+        this.resetTimeline();
+        this.mountHistory();
+        this.appendNotice("已分叉为新会话，可继续对话", dim);
+        this.scroll.scrollToEnd();
+        return;
+      }
+      this.handleRestoreOutcome(outcome, info.threadId);
+    } catch (error) {
+      this.appendNotice(`✗ 分叉会话失败：${messageOf(error)}`, this.palette.error);
+    } finally {
+      this.switchingSession = false;
+    }
+  }
+
+  private showConflictDialog(variant: ConflictVariant, threadId: string, message: string): void {
+    if (this.conflictOverlay !== undefined) return;
+    const dialog = new ConflictDialog({
+      variant,
+      message,
+      palette: this.palette,
+      onChoice: (choice) => {
+        this.closeConflictDialog();
+        this.handleConflictChoice(choice, threadId);
+      },
+    });
+    this.conflictOverlay = this.tui.showOverlay(dialog, {
+      width: "72%",
+      maxHeight: "60%",
+      anchor: "center",
+      margin: 1,
+    });
+    this.requestRender();
+  }
+
+  private closeConflictDialog(): void {
+    const overlay = this.conflictOverlay;
+    this.conflictOverlay = undefined;
+    overlay?.hide();
+    this.requestRender();
+  }
+
+  private handleConflictChoice(choice: ConflictChoice, threadId: string): void {
+    switch (choice) {
+      case "fork":
+        void this.forkThreadAndEnter(threadId);
+        return;
+      case "read-only":
+        void this.enterReadOnly(threadId);
+        return;
+      case "retry":
+        void this.restoreSession(threadId, { modelProvider: this.currentModelProvider() });
+        return;
+      case "cancel":
+        this.flash("已取消恢复");
+        return;
+    }
+  }
+
+  private currentModelProvider(): string | null {
+    return this.currentThread.modelProvider ?? this.options.threadInfo.modelProvider ?? null;
+  }
+
+  private adoptThread(info: ThreadStartInfo, readOnly: boolean): void {
+    this.currentThread = info;
+    this.readOnly = readOnly;
+    this.readOnlyBanner.setEnabled(readOnly);
+    this.session.setThread({
+      threadId: info.threadId,
+      historyMode: info.historyMode,
+      mode: readOnly ? "read-only" : "writable",
+    });
+    this.footer.update({
+      model: info.model,
+      reasoningEffort: info.reasoningEffort,
+      approvalPolicy: info.approvalPolicy,
+      sandbox: info.sandbox,
+      cwd: info.cwd === "" ? this.options.cwd : info.cwd,
+      threadId: info.threadId,
+      activity: "idle",
+      transient: null,
+    });
+    this.requestRender();
+  }
+
+  private resetTimeline(): void {
+    this.timeline.clear();
+    this.userItems.clear();
+    this.agentCards.clear();
+    this.historyTimeline = undefined;
+    this.activeTurnId = null;
+    this.stopSpinner();
+    this.transient = null;
+    this.requestRender();
+  }
+
+  private mountHistory(): void {
+    this.timeline.clear();
+    const timeline = new HistoryTimeline({
+      store: this.session,
+      pager: this.pager,
+      palette: this.palette,
+      scroll: () => this.scroll,
+      requestRender: () => this.requestRender(),
+      toast: (message) => this.flash(message),
+    });
+    this.historyTimeline = timeline;
+    this.timeline.addChild(timeline);
+    this.requestRender();
+  }
+
   // ── rendering state ───────────────────────────────────────────────────────
 
   private startSpinner(): void {
@@ -457,6 +801,8 @@ class TuiApp implements App {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
     this.stopSpinner();
+    this.pickerOverlay = undefined;
+    this.conflictOverlay = undefined;
 
     // 1. Restore the terminal *first*: the alt screen, cursor and mouse modes are the
     //    user's terminal, and a wedged backend must never keep it hostage.

@@ -3,6 +3,7 @@ import type {
   BackendEvent,
   BackendEventListener,
   ThreadStartInfo,
+  ThreadSwitchOptions,
 } from "../../src/backend/backend.js";
 
 export const FAKE_THREAD: ThreadStartInfo = {
@@ -30,6 +31,16 @@ export class FakeBackend implements BackendClient {
   shutdownCalls = 0;
   startTurnError: Error | undefined;
   interruptError: Error | undefined;
+  resumeError: Error | undefined;
+  forkError: Error | undefined;
+
+  /** Recorded `thread/resume` / `thread/fork` calls (App integration assertions). */
+  readonly resumeCalls: { threadId: string; options: ThreadSwitchOptions | undefined }[] = [];
+  readonly forkCalls: { threadId: string; options: ThreadSwitchOptions | undefined }[] = [];
+  /** Recorded requests and scripted responses/errors per method (history + picker tests). */
+  readonly requests: { method: string; params: unknown }[] = [];
+  private readonly responses = new Map<string, unknown[]>();
+  private readonly errors = new Map<string, Error[]>();
 
   private turnCounter = 0;
   private readonly listeners = new Set<BackendEventListener>();
@@ -41,7 +52,21 @@ export class FakeBackend implements BackendClient {
 
   startThread(): Promise<ThreadStartInfo> {
     this.startThreadCalls += 1;
-    return Promise.resolve(this.threadInfo);
+    // `/new` always yields a distinct thread; the app's initial thread is injected separately.
+    return Promise.resolve({ ...this.threadInfo, threadId: "01b2c761-9004-7892-bd68-22997978cdaa" });
+  }
+
+  resumeThread(threadId: string, options?: ThreadSwitchOptions): Promise<ThreadStartInfo> {
+    this.resumeCalls.push({ threadId, options });
+    if (this.resumeError) return Promise.reject(this.resumeError);
+    return Promise.resolve(this.infoFor(threadId));
+  }
+
+  forkThread(threadId: string, options?: ThreadSwitchOptions): Promise<ThreadStartInfo> {
+    this.forkCalls.push({ threadId, options });
+    if (this.forkError) return Promise.reject(this.forkError);
+    const forkedId = `forked-${this.forkCalls.length}`;
+    return Promise.resolve(this.infoFor(forkedId));
   }
 
   startTurn(input: { text: string }): Promise<{ turnId: string }> {
@@ -57,8 +82,35 @@ export class FakeBackend implements BackendClient {
     return Promise.resolve();
   }
 
-  request<T = unknown>(): Promise<T> {
+  request<T = unknown>(method = "", params?: unknown): Promise<T> {
+    this.requests.push({ method, params });
+    const error = this.errors.get(method)?.shift();
+    if (error !== undefined) return Promise.reject(error);
+    const response = this.responses.get(method)?.shift();
+    if (response !== undefined) return Promise.resolve(response as T);
     return Promise.resolve({} as T);
+  }
+
+  /** Queues one response for the next request to `method`. */
+  respond(method: string, response: unknown): void {
+    const queue = this.responses.get(method) ?? [];
+    queue.push(response);
+    this.responses.set(method, queue);
+  }
+
+  /** Queues one rejection for the next request to `method`. */
+  fail(method: string, error: Error): void {
+    const queue = this.errors.get(method) ?? [];
+    queue.push(error);
+    this.errors.set(method, queue);
+  }
+
+  private infoFor(threadId: string): ThreadStartInfo {
+    return {
+      ...this.threadInfo,
+      threadId,
+      modelProvider: this.threadInfo.modelProvider ?? "openai",
+    };
   }
 
   onEvent(listener: BackendEventListener): () => void {

@@ -10,6 +10,7 @@ import type {
   BackendEventListener,
   StreamItem,
   ThreadStartInfo,
+  ThreadSwitchOptions,
   TurnTerminalStatus,
 } from "./backend.js";
 import type { SupervisorExit } from "./process-supervisor.js";
@@ -125,6 +126,34 @@ export class CodexBackend implements BackendClient {
       ephemeral: false,
     };
     const response = await this.rpc.request("thread/start", params);
+    const info = parseThreadStartResponse(response, this.cwd);
+    this.threadId = info.threadId;
+    return info;
+  }
+
+  async resumeThread(threadId: string, options: ThreadSwitchOptions = {}): Promise<ThreadStartInfo> {
+    const params: v2.ThreadResumeParams = {
+      threadId,
+      excludeTurns: true,
+      ...(options.modelProvider === undefined || options.modelProvider === null
+        ? {}
+        : { modelProvider: options.modelProvider }),
+    };
+    const response = await this.rpc.request("thread/resume", params);
+    const info = parseThreadStartResponse(response, this.cwd);
+    this.threadId = info.threadId;
+    return info;
+  }
+
+  async forkThread(threadId: string, options: ThreadSwitchOptions = {}): Promise<ThreadStartInfo> {
+    const params: v2.ThreadForkParams = {
+      threadId,
+      excludeTurns: true,
+      ...(options.modelProvider === undefined || options.modelProvider === null
+        ? {}
+        : { modelProvider: options.modelProvider }),
+    };
+    const response = await this.rpc.request("thread/fork", params);
     const info = parseThreadStartResponse(response, this.cwd);
     this.threadId = info.threadId;
     return info;
@@ -312,7 +341,13 @@ export function parseThreadStartResponse(response: unknown, fallbackCwd: string)
     approvalPolicy: formatApprovalPolicy(record.approvalPolicy),
     sandbox: formatSandboxPolicy(record.sandbox),
     historyMode: asString(thread.historyMode) ?? asString(record.historyMode) ?? null,
+    ...providerField(asString(record.modelProvider) ?? asString(thread.modelProvider)),
   };
+}
+
+/** Optional provider field: omitted when the server did not report one (older responses). */
+function providerField(value: string | undefined): { modelProvider?: string } {
+  return value === undefined ? {} : { modelProvider: value };
 }
 
 /** `AskForApproval` may be a string enum or the experimental `{granular: …}` object. */
