@@ -85,7 +85,7 @@ async function makeApp(cwd: string, overrides: Partial<CreateAppOptions> = {}): 
     gitBranch: "ticket/24-search-export",
     packageVersion: "0.0.1",
     clock,
-    clipboard: clipboard.deps,
+    clipboardWriter: clipboard.deps,
     codexVersion: "0.180.0",
     ...overrides,
   });
@@ -135,12 +135,12 @@ function startTurn(harness: Harness, turnId: string): void {
   harness.backend.emit({ type: "turn-started", threadId: THREAD, turnId });
 }
 
-function userMessage(harness: Harness, turnId: string, id: string, text: string, imagePaths?: readonly string[]): void {
+function userMessage(harness: Harness, turnId: string, id: string, text: string, images?: readonly string[]): void {
   harness.backend.emit({
     type: "item-completed",
     threadId: THREAD,
     turnId,
-    item: { kind: "user-message", id, text, ...(imagePaths === undefined ? {} : { imagePaths }) },
+    item: { kind: "user-message", id, text, ...(images === undefined ? {} : { images }) },
   });
 }
 

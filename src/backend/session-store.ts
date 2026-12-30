@@ -59,8 +59,8 @@ export type SessionItem =
       readonly kind: "userMessage";
       readonly clientId: string | null;
       readonly text: string;
-      /** Local attachment paths (`localImage` content parts), written literally by `/export`. */
-      readonly imagePaths: readonly string[];
+      /** `localImage` paths from the message content, kept for cards and `/export`. */
+      readonly images: readonly string[];
     })
   | (SessionItemBase & { readonly kind: "agentMessage"; readonly text: string; readonly phase: string | null })
   | (SessionItemBase & {
@@ -683,7 +683,7 @@ function mergeItem(existing: SessionItem, next: SessionItem): SessionItem {
       const previous = existing.kind === "userMessage" ? existing : undefined;
       return {
         ...next,
-        imagePaths: next.imagePaths.length > 0 ? next.imagePaths : (previous?.imagePaths ?? []),
+        images: next.images.length > 0 ? next.images : (previous?.images ?? []),
         revision: existing.revision + 1,
       };
     }
@@ -753,12 +753,12 @@ function parseItem(raw: unknown): SessionItem | undefined {
     case "userMessage": {
       const parts = asArray(record.content) ?? [];
       const text = parts.map((part) => asString(asRecord(part)?.text) ?? "").join("");
-      const imagePaths = parts.flatMap((part) => {
-        const partRecord = asRecord(part);
-        const path = asString(partRecord?.path);
-        return partRecord?.type === "localImage" && path !== undefined ? [path] : [];
-      });
-      return { ...base, kind: "userMessage", clientId: asString(record.clientId) ?? null, text, imagePaths };
+      const images = parts
+        .map((part) => asRecord(part))
+        .filter((part) => asString(part?.type) === "localImage")
+        .map((part) => asString(part?.path))
+        .filter((path): path is string => path !== undefined);
+      return { ...base, kind: "userMessage", clientId: asString(record.clientId) ?? null, text, images };
     }
     case "agentMessage":
       return { ...base, kind: "agentMessage", text: asString(record.text) ?? "", phase: asString(record.phase) ?? null };

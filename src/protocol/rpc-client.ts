@@ -6,6 +6,7 @@ import {
   encodeNotification,
   encodeRequest as encodeRequestLine,
 } from "./framing.js";
+import { NO_REPLY, safeDeclineResult } from "./server-requests.js";
 import type { InitializeCapabilities } from "./generated/index.js";
 
 /**
@@ -323,7 +324,7 @@ export class RpcClient {
   private handleServerRequest(request: ServerRequest): void {
     const handler = this.serverRequestHandlers.values().next().value as ServerRequestHandler | undefined;
     if (!handler) {
-      this.replyWithError(request.id, `unsupported server request: ${request.method}`);
+      this.replySafely(request, `unsupported server request: ${request.method}`);
       return;
     }
 
@@ -331,18 +332,25 @@ export class RpcClient {
     try {
       outcome = handler(request);
     } catch (error) {
-      this.replyWithError(request.id, error instanceof Error ? error.message : String(error));
+      this.replySafely(request, error instanceof Error ? error.message : String(error));
       return;
     }
 
     if (isPromiseLike(outcome)) {
       void outcome.then(
-        (value) => this.replyWithResult(request.id, value),
-        (error: unknown) => this.replyWithError(request.id, error instanceof Error ? error.message : String(error)),
+        (value) => this.finishServerRequest(request, value),
+        (error: unknown) => this.replySafely(request, error instanceof Error ? error.message : String(error)),
       );
       return;
     }
-    this.replyWithResult(request.id, outcome);
+    this.finishServerRequest(request, outcome);
+  }
+
+  private finishServerRequest(request: ServerRequest, result: unknown): void {
+    // A handler that settled the request out-of-band (e.g. `serverRequest/resolved` arrived
+    // first) resolves with the sentinel: the request is gone, so no reply frame is written.
+    if (result === NO_REPLY) return;
+    this.replyWithResult(request.id, result);
   }
 
   private replyWithResult(id: RequestId, result: unknown): void {
@@ -350,13 +358,19 @@ export class RpcClient {
   }
 
   /**
-   * Refuses a server request with a JSON-RPC error envelope. Approval-style requests must
-   * never be declined this way (a user "no" has to be a `result`); until ticket #20 installs
-   * the approval UI, an unhandled method is a genuine client bug and should fail the call
-   * rather than leave the turn blocked forever.
+   * Answers a request the handler refused or could not handle. Approvals and the other known
+   * server requests get their protocol-defined negative result — an approval answered with a
+   * JSON-RPC error would fail the turn. Only a method with no known negative result falls back
+   * to a `null` result plus a protocol violation, which still prevents a call hanging.
    */
-  private replyWithError(id: RequestId, message: string): void {
-    this.write(encodeFrame({ id, error: { code: -32601, message } }));
+  private replySafely(request: ServerRequest, message: string): void {
+    const fallback = safeDeclineResult(request.method);
+    if (fallback !== undefined) {
+      this.replyWithResult(request.id, fallback);
+      return;
+    }
+    this.violation(`${message}: no safe result known for this method, replying with null`);
+    this.replyWithResult(request.id, null);
   }
 
   private write(line: string): void {

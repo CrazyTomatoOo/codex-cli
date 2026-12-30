@@ -136,7 +136,7 @@ function userSection(
   options: ExportOptions,
 ): string[] {
   const lines = [steer ? "### 用户（插话）" : "### 用户", "", item.text.trimEnd() === "" ? "（空消息）" : item.text.trimEnd()];
-  for (const path of item.imagePaths) {
+  for (const path of item.images) {
     const target = options.imagePath === undefined ? `\`${path}\`` : `\`${options.imagePath(path)}\``;
     lines.push("", `- 图片附件：${target}`);
   }

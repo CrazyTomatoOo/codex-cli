@@ -6,6 +6,9 @@
  * a supervised child process.
  */
 
+import type { RequestId } from "../protocol/framing.js";
+import type { ApprovalKind } from "../protocol/server-requests.js";
+
 /** Effective thread configuration as reported by `thread/start`. */
 export interface ThreadStartInfo {
   readonly threadId: string;
@@ -54,8 +57,8 @@ export type StreamItem =
       readonly text: string;
       /** Echoed `clientUserMessageId` for optimistic steer cards. */
       readonly clientId?: string;
-      /** `localImage` attachment paths, exported literally (or copied with `--images`). */
-      readonly imagePaths?: readonly string[];
+      /** `localImage` paths from the message content (user-pasted images). */
+      readonly images?: readonly string[];
     }
   | { readonly kind: "agent-message"; readonly id: string; readonly text: string }
   | {
@@ -208,6 +211,22 @@ export type BackendEvent =
       readonly totalTokens: number;
     }
   | {
+      readonly type: "approval-request";
+      readonly method: string;
+      readonly requestId: RequestId;
+      readonly kind: ApprovalKind;
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly itemId: string;
+      /** Approval params verbatim (inner snake_case keys preserved). */
+      readonly params: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly type: "server-request-resolved";
+      readonly threadId: string;
+      readonly requestId: RequestId;
+    }
+  | {
       readonly type: "backend-exited";
       readonly expected: boolean;
       readonly code: number | null;
@@ -259,6 +278,15 @@ export interface BackendClient {
   interruptTurn(turnId: string): Promise<void>;
   /** Escape hatch for methods without a dedicated wrapper (e.g. `thread/list`). */
   request<T = unknown>(method: string, params?: unknown): Promise<T>;
+  /**
+   * Answers a pending server request with its protocol result payload. Idempotent: a request
+   * that was already answered or already resolved server-side writes nothing.
+   */
+  answerServerRequest(requestId: RequestId, result: unknown): void;
+  /** Drops a pending server request locally without writing a reply (disconnect cleanup). */
+  abandonServerRequest(requestId: RequestId): void;
+  /** Writes one diagnostic line to the backend log (non-current-thread refusals, legacy). */
+  log(message: string): void;
   onEvent(listener: BackendEventListener): () => void;
   /** Idempotent: stops the backend process group and rejects in-flight requests. */
   shutdown(): Promise<void>;

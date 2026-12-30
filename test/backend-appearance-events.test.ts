@@ -48,6 +48,23 @@ async function startedBackend(): Promise<{
 }
 
 describe("mapItem typed projections", () => {
+  it("keeps localImage paths from user message content", () => {
+    const item = mapItem({
+      type: "userMessage",
+      id: "u1",
+      clientId: null,
+      content: [
+        { type: "text", text: "look", text_elements: [] },
+        { type: "localImage", path: "/tmp/pasted.png" },
+      ],
+    });
+
+    assert.equal(item?.kind, "user-message");
+    if (item?.kind !== "user-message") return;
+    assert.equal(item.text, "look");
+    assert.deepEqual(item.images, ["/tmp/pasted.png"]);
+  });
+
   it("projects commandExecution output, status and timing", () => {
     const item = mapItem({
       type: "commandExecution",
@@ -222,12 +239,12 @@ describe("notification projection for live cards", () => {
   it("still ignores unrelated notifications", async () => {
     const { transport, events, threadId } = await startedBackend();
     for (const [method, params] of [
-      ["serverRequest/resolved", { threadId, requestId: 0 }],
       ["deprecationNotice", { summary: "x", details: null }],
       ["someFutureNotification", { anything: true }],
     ] as const) {
       transport.server({ method, params });
     }
+    // `serverRequest/resolved` now maps to an event; the approvals tests cover it.
     assert.deepEqual(events, []);
   });
 });

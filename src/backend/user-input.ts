@@ -1,9 +1,10 @@
 import type { UserInput } from "./backend.js";
 
-/** Builds the wire `input` array: one text item plus one `localImage` per attachment. */
+/**
+ * Builds the wire `input` array: a text item (only when the text is non-empty) followed by one
+ * `localImage` per attachment. An attachments-only send is valid and carries no empty text item.
+ */
 export function buildUserInput(text: string, images: readonly string[] = []): UserInput[] {
-  return [
-    { type: "text", text, text_elements: [] },
-    ...images.map((path): UserInput => ({ type: "localImage", path })),
-  ];
+  const items: UserInput[] = text === "" ? [] : [{ type: "text", text, text_elements: [] }];
+  return [...items, ...images.map((path): UserInput => ({ type: "localImage", path }))];
 }

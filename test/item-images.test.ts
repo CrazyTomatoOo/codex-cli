@@ -24,13 +24,13 @@ describe("user message attachments", () => {
     assert.equal(item?.kind, "user-message");
     if (item?.kind !== "user-message") return;
     assert.equal(item.text, "看这两张图");
-    assert.deepEqual(item.imagePaths, ["/tmp/a.png", "/tmp/b.png"]);
+    assert.deepEqual(item.images, ["/tmp/a.png", "/tmp/b.png"]);
   });
 
   it("omits the field for messages without local attachments", () => {
     const item = mapItem({ type: "userMessage", id: "u2", clientId: null, content: [{ type: "text", text: "hi" }] });
     assert.equal(item?.kind, "user-message");
     if (item?.kind !== "user-message") return;
-    assert.equal(item.imagePaths, undefined);
+    assert.equal(item.images, undefined);
   });
 });

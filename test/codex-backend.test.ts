@@ -438,13 +438,14 @@ describe("CodexBackend turn lifecycle", () => {
 
     for (const [method, params] of [
       ["thread/tokenUsage/updated", { threadId: info.threadId, turnId: "turn-1", tokenUsage: { total: {}, last: {}, modelContextWindow: 1 } }],
-      ["serverRequest/resolved", { threadId: info.threadId, requestId: 0 }],
       ["deprecationNotice", { summary: "x", details: null }],
       ["someFutureNotification", { anything: true }],
     ] as const) {
       transport.server({ method, params, emittedAtMs: 1 });
     }
 
+    // `serverRequest/resolved` is handled by the approvals slice; it carries a request id,
+    // so it is asserted separately in `backend-approvals.test.ts`.
     assert.deepEqual(events, []);
   });
 
