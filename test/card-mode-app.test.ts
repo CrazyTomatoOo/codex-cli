@@ -232,6 +232,19 @@ describe("card selection mode", () => {
     assert.match(screenText(harness.app), /draftmore/);
   });
 
+  it("Ctrl+O toggles the mode back off", async () => {
+    const harness = await makeApp();
+    mountCommandCard(harness, "ls -la");
+    harness.terminal.feed(CTRL_O);
+    await settle(harness);
+    assert.match(screenText(harness.app), /选卡中/);
+
+    harness.terminal.feed(CTRL_O);
+    await settle(harness);
+    assert.doesNotMatch(screenText(harness.app), /选卡中/);
+    assert.doesNotMatch(screenText(harness.app), /▸ /);
+  });
+
   it("swallows unlisted printable keys", async () => {
     const harness = await makeApp();
     mountCommandCard(harness, "ls -la");

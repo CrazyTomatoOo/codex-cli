@@ -19,6 +19,7 @@ export type KeybindingScope =
   | "alt-search"
   | "full-view"
   | "approval"
+  | "mcp-url"
   | "search-result";
 
 export interface KeybindingAction {

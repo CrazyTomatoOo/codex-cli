@@ -247,6 +247,7 @@ export function sanitizeKeybindings(
 
   return { userBindings, warnings };
 }
+
 // ── conflict detection and removal (§6.2) ────────────────────────────────────
 
 /**

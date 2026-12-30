@@ -68,6 +68,11 @@ export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
     description: "把完整会话 Markdown 复制到剪贴板",
   },
   { name: "fork", aliases: [], description: "分叉当前会话副本并继续" },
+  {
+    name: "expand-collapsed-history",
+    aliases: ["expand-history"],
+    description: "重新展开顶部被收起的较早 Turn（等价点击收拢占位条）",
+  },
   { name: "reload-keys", aliases: [], description: "重新读取 [keybindings] 并立即热生效" },
   { name: "logs", aliases: [], description: "查看日志文件路径与末尾 20 行" },
   { name: "help", aliases: [], description: "打开快捷键与 / 命令速查面板（同 F1）" },
