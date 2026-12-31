@@ -48,10 +48,10 @@
 
 **架构决策记录（ADR）**：`docs/adr/` 下 ADR-0001（后端用 codex app-server stdio）、ADR-0002（用 `TuiAltScreen`）、ADR-0003（受限终端图片降级用半块缩略图）、ADR-0004（外观与卡片样式开放可配并独立存 `tui.toml`）。
 **领域词汇**：根目录 `GLOSSARY.md`（统一术语命名，避免混用别名）。
-**底层事实研究报告**（放在一次性调研分支，实现遇到协议/库细节疑问时查阅原始证据）：
-- 协议：`research/app-server-protocol` 分支 `docs/research/app-server-protocol.md`
-- 渲染高亮：`research/rendering-highlighting` 分支 `docs/research/rendering-highlighting.md`
-- Mermaid 与图片：`research/tui-media-mermaid` 分支 `docs/research/tui-media-mermaid.md`
+**底层事实研究报告**（已从调研分支归档进本目录，实现遇到协议/库细节疑问时查阅原始证据）：
+- 协议：[../research/app-server-protocol.md](../research/app-server-protocol.md)
+- 渲染高亮：[../research/rendering-highlighting.md](../research/rendering-highlighting.md)
+- Mermaid 与图片：[../research/tui-media-mermaid.md](../research/tui-media-mermaid.md)
 
 ## 3. 建议代码模块边界（供实现会话参考）
 
@@ -132,4 +132,4 @@ src/
 
 - 寻路与原型阶段的两个一次性分支（`prototype/visual-timeline` 主视觉原型与 `prototype/media-tui` Mermaid/图片原型）已在正式实现合并后按用户要求清理删除，本地 worktree 与远端分支均已移除，不再作为实现依据。
 - 正式实现、测试套件与性能基准脚本均已合并在 `main` 分支：日常回归运行 `npm test` 与 `npm run test:pty`，性能预算验收运行 `npm run bench` 或 CI 版 `npm run bench:ci`。
-- 协议与工程调研报告仍保存在 `research/*` 分支（见第 2 节链接），仅作协议与库细节的证据备查。
+- 协议与工程调研报告已归档进 `main` 分支的 `docs/research/` 目录（见第 2 节相对链接），原 `research/*` 分支已清理，报告内容在仓库内长期保留备查。
