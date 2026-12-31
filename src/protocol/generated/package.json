@@ -1,0 +1,4 @@
+{
+  "//": "Vendored `codex app-server generate-ts` output is type-only TypeScript with extensionless relative imports; marking it CommonJS-format lets NodeNext resolution accept them. Never imported at runtime.",
+  "type": "commonjs"
+}
