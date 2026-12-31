@@ -114,7 +114,7 @@ src/
 
 ### Phase 3 · 视觉组件、三档密度与 Diff/Markdown 渲染
 - 实现 `theme-manager`（三主题+自定义+`tui.toml`）、`diff-engine`、全部卡片组件（`framed`/`rail` 双样式）、`Markdown` 代码块 `highlightCode` 接 hljs、两行 Footer 与 Chip 附件栏、`tui.altScreen` 搜索样式接入。
-- **验收**：对照 `prototype/visual-timeline` 的 6 张原型截图视觉对齐；用视觉原型断言逐行检查 64/80/128 列下 `visibleWidth <= width`；流式模拟长表格（可参考票据 #8 原型）连续输出时无词法重排抖动。
+- **验收**：对照 `docs/spec/timeline-layout.md` 的容器、边框、配色与卡片规范核对视觉呈现；用视觉原型断言逐行检查 64/80/128 列下 `visibleWidth <= width`；模拟长表格连续流式输出时无词法重排抖动。
 
 ### Phase 4 · 审批/提问、Steer 交互与键位/斜杠命令
 - 实现 `pending-requests.ts`、全部审批与提问/elicit 弹窗、FIFO 队列与 `defer-request`、`turn/steer` + `queue-input` 与失败兜底、单一 `KeybindingsManager`（`TUI_KEYBINDINGS` + `codex.*`）与 `sanitizeKeybindings`/冲突检查/`/reload-keys`、全部 `/` 命令与 `CombinedAutocompleteProvider`、速查面板。
@@ -124,12 +124,12 @@ src/
 - 实现 `connection-manager`（心跳、退避熔断、`connectionEpoch`、重连权威对账）、桌面通知、`/search-full` 与渐进扩搜、OSC 133 注入与 Prompt 跳转、`/export` 与 `/export-clipboard`、挂载窗口收拢占位与高度锚点补偿。
 - **验收**：
   - 用 `--codex-bin` 传入包装脚本模拟子进程运行中途被 `kill -9`：验证横幅自动按 1/2/4/8/16s 重连、重连成功后僵尸 spinner 变「已中断（连接断开）」、本地未落盘 Steer 标「发送失败」可重发、重连成功不自动发出断连期输入队列。
-  - 运行性能基准脚本（参照 `prototype/visual-timeline` 的 `bench-performance.mts`）达到基线 A（200/1000 轮 `contentChanged` 帧均值 ≤4ms / P95 ≤12ms，阈值按 CI 环境合理设定）与基线 B（5000 轮收拢上限生效）。
+  - 运行性能基准脚本（仓库内置脚本 `npm run bench:ci`）达到基线 A（200/1000 轮 `contentChanged` 帧均值 ≤4ms / P95 ≤12ms，阈值按 CI 环境合理设定）与基线 B（5000 轮收拢上限生效）。
   - OSC 133 单测：每条用户消息首行 `startsWith("\x1b]133;A\x07")` 且 `visibleWidth` 与无标记时一致；内建 `Ctrl+Shift+↑`/`↓` 能跳到上/下一条用户消息。
   - `/export` 在只加载了部分历史页时导出文件包含完整会话轮次（数 Turn 数核对），且导出后用户滚动位置不变；`/export-clipboard` 复制 >50KB 会话在 macOS 用 `pbpaste` 核对字节数完全一致（验证原生剪贴板无截断）。
 
-## 6. 原型与截图资产（只作参考，不合并进正式实现）
+## 6. 原型与验证资产说明
 
-- 主视觉原型分支 `prototype/visual-timeline`（`prototypes/visual-timeline/`：卡片、配色、流式模拟、审批样张、6 张截图与性能基准脚本）。
-- Mermaid 与图片原型分支 `prototype/media-tui`（`prototypes/media-tui/`：Mermaid 卡片与放大、Kitty 图片与半块缩略图、附件 Chip 对比）。
-- 这两个分支都是从 main 切出的 throwaway 分支；实现会话应依据本规格**重新编写干净实现**，可从中参考局部算法（如半块采样公式、fit-box 修正、SGR 宽度处理与基准测量方法），不要整目录合并。
+- 寻路与原型阶段的两个一次性分支（`prototype/visual-timeline` 主视觉原型与 `prototype/media-tui` Mermaid/图片原型）已在正式实现合并后按用户要求清理删除，本地 worktree 与远端分支均已移除，不再作为实现依据。
+- 正式实现、测试套件与性能基准脚本均已合并在 `main` 分支：日常回归运行 `npm test` 与 `npm run test:pty`，性能预算验收运行 `npm run bench` 或 CI 版 `npm run bench:ci`。
+- 协议与工程调研报告仍保存在 `research/*` 分支（见第 2 节链接），仅作协议与库细节的证据备查。
